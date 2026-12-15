@@ -1,0 +1,6 @@
+{
+  "name": "OmniChat",
+  "description": "Universal BYOK AI chat app supporting Gemini, ChatGPT, Claude, and 3rd-party endpoints with unlimited media attachments, persistent smart memory, model and credit detection, markdown code blocks, and responsive dark mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
