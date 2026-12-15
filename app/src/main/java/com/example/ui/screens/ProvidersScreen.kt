@@ -498,6 +498,24 @@ fun ProvidersScreen(
                             text = "Custom System Instructions",
                             style = MaterialTheme.typography.titleMedium,
                         )
+                        val personas = listOf(
+                            "Balanced" to "",
+                            "Tagalog / English" to "Speak naturally in Tagalog and English (Taglish), friendly and easy to understand.",
+                            "Coding Pro" to "Provide production-ready code blocks with brief, clear explanations and edge-case checks.",
+                            "Concise" to "Be ultra-concise, structured with bullet points, and skip filler.",
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            personas.forEach { (title, prompt) ->
+                                FilterChip(
+                                    selected = systemPromptDraft == prompt,
+                                    onClick = { systemPromptDraft = prompt },
+                                    label = { Text(title, style = MaterialTheme.typography.labelSmall) },
+                                )
+                            }
+                        }
                         OutlinedTextField(
                             value = systemPromptDraft,
                             onValueChange = { systemPromptDraft = it },

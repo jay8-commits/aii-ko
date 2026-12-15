@@ -6,6 +6,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,8 +21,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.WrapText
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -66,6 +69,11 @@ sealed interface MarkdownBlock {
 }
 
 object MarkdownParser {
+    private val headingRegex = Regex("""^(#{1,4})\s+(.+)$""")
+    private val tableSepRegex = Regex("""^\|[\s\-:|]+\|$""")
+    private val bulletRegex = Regex("""^([-*+])\s+(.+)$""")
+    private val orderedRegex = Regex("""^(\d+\.)\s+(.+)$""")
+
     fun parse(input: String): List<MarkdownBlock> {
         if (input.isBlank()) return emptyList()
         val lines = input.replace("\r\n", "\n").split("\n")
@@ -73,6 +81,7 @@ object MarkdownParser {
         var i = 0
 
         while (i < lines.size) {
+            val startIndex = i
             val line = lines[i]
             val trimmed = line.trim()
 
@@ -113,8 +122,8 @@ object MarkdownParser {
                 continue
             }
 
-            // Heading
-            val headingMatch = Regex("""^(#{1,4})\s+(.+)$""").find(trimmed)
+            // Heading (requires space after 1-4 #s)
+            val headingMatch = headingRegex.find(trimmed)
             if (headingMatch != null) {
                 blocks.add(
                     MarkdownBlock.Heading(
@@ -139,11 +148,11 @@ object MarkdownParser {
 
             // Markdown Table
             if (trimmed.startsWith("|") && trimmed.endsWith("|") && i + 1 < lines.size &&
-                lines[i + 1].trim().matches(Regex("""^\|[\s\-:|]+\|$"""))
+                lines[i + 1].trim().matches(tableSepRegex)
             ) {
                 val rows = mutableListOf<List<String>>()
                 rows.add(splitTableRow(trimmed))
-                i += 2 // skip header & separator
+                i += 2
                 while (i < lines.size) {
                     val rowLine = lines[i].trim()
                     if (!rowLine.startsWith("|")) break
@@ -155,7 +164,7 @@ object MarkdownParser {
             }
 
             // Unordered list
-            val bulletMatch = Regex("""^([-*+])\s+(.+)$""").find(trimmed)
+            val bulletMatch = bulletRegex.find(trimmed)
             if (bulletMatch != null) {
                 blocks.add(MarkdownBlock.BulletItem("•", bulletMatch.groupValues[2]))
                 i++
@@ -163,25 +172,29 @@ object MarkdownParser {
             }
 
             // Ordered list
-            val numMatch = Regex("""^(\d+\.)\s+(.+)$""").find(trimmed)
+            val numMatch = orderedRegex.find(trimmed)
             if (numMatch != null) {
                 blocks.add(MarkdownBlock.BulletItem(numMatch.groupValues[1], numMatch.groupValues[2]))
                 i++
                 continue
             }
 
-            // Paragraph
+            // Paragraph (always consumes at least the first line so `i` strictly advances)
             val paraLines = mutableListOf<String>()
+            paraLines.add(line)
+            i++
             while (i < lines.size) {
                 val cur = lines[i]
                 val curTrim = cur.trim()
                 if (curTrim.isEmpty() ||
                     curTrim.startsWith("```") ||
-                    curTrim.startsWith("#") ||
+                    headingRegex.matches(curTrim) ||
                     curTrim.startsWith(">") ||
                     curTrim == "---" ||
                     curTrim == "***" ||
-                    curTrim.matches(Regex("""^([-*+]|\d+\.)\s+.+$"""))
+                    curTrim == "___" ||
+                    bulletRegex.matches(curTrim) ||
+                    orderedRegex.matches(curTrim)
                 ) {
                     break
                 }
@@ -189,6 +202,11 @@ object MarkdownParser {
                 i++
             }
             blocks.add(MarkdownBlock.Paragraph(paraLines.joinToString("\n")))
+
+            // Safety invariant
+            if (i <= startIndex) {
+                i = startIndex + 1
+            }
         }
         return blocks
     }
@@ -335,6 +353,7 @@ fun CopyableCodeBlock(
 ) {
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
+    var wrapLines by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -354,7 +373,7 @@ fun CopyableCodeBlock(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(CodeBlockHeader)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -375,32 +394,46 @@ fun CopyableCodeBlock(
                     )
                 }
 
-                TextButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(code))
-                        copied = true
-                    },
-                    modifier = Modifier.testTag("copy_code_button"),
-                ) {
-                    Icon(
-                        imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        contentDescription = "Copy code block",
-                        tint = if (copied) MaterialTheme.colorScheme.tertiary else CodeBlockAccent,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = if (copied) "Copied!" else "Copy",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (copied) MaterialTheme.colorScheme.tertiary else CodeBlockText,
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { wrapLines = !wrapLines },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WrapText,
+                            contentDescription = "Toggle line wrap",
+                            tint = if (wrapLines) CodeBlockAccent else CodeBlockText.copy(alpha = 0.55f),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(code))
+                            copied = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.testTag("copy_code_button"),
+                    ) {
+                        Icon(
+                            imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy code block",
+                            tint = if (copied) MaterialTheme.colorScheme.tertiary else CodeBlockAccent,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (copied) "Copied!" else "Copy",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (copied) MaterialTheme.colorScheme.tertiary else CodeBlockText,
+                        )
+                    }
                 }
             }
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                    .then(if (wrapLines) Modifier else Modifier.horizontalScroll(rememberScrollState()))
                     .padding(14.dp),
             ) {
                 SelectionContainer {
@@ -425,7 +458,6 @@ private fun buildInlineAnnotatedString(text: String): AnnotatedString {
         buildAnnotatedString {
             var idx = 0
             while (idx < text.length) {
-                // Inline code `...`
                 if (text[idx] == '`') {
                     val end = text.indexOf('`', idx + 1)
                     if (end > idx + 1) {
@@ -443,7 +475,6 @@ private fun buildInlineAnnotatedString(text: String): AnnotatedString {
                         continue
                     }
                 }
-                // Bold **...**
                 if (text.startsWith("**", idx)) {
                     val end = text.indexOf("**", idx + 2)
                     if (end > idx + 2) {
@@ -454,7 +485,6 @@ private fun buildInlineAnnotatedString(text: String): AnnotatedString {
                         continue
                     }
                 }
-                // Italic *...*
                 if (text[idx] == '*' && (idx + 1 < text.length && text[idx + 1] != ' ')) {
                     val end = text.indexOf('*', idx + 1)
                     if (end > idx + 1) {
@@ -465,7 +495,6 @@ private fun buildInlineAnnotatedString(text: String): AnnotatedString {
                         continue
                     }
                 }
-                // Markdown link [label](url)
                 if (text[idx] == '[') {
                     val closeBracket = text.indexOf(']', idx + 1)
                     if (closeBracket > idx + 1 && closeBracket + 1 < text.length && text[closeBracket + 1] == '(') {

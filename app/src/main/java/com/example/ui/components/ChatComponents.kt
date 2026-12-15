@@ -2,6 +2,11 @@ package com.example.ui.components
 
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -32,10 +37,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
@@ -56,8 +63,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SettingsBrightness
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Videocam
-import androidx.compose.ui.window.Dialog
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -86,6 +93,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -98,14 +106,18 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
@@ -150,7 +162,6 @@ fun SidebarDrawerContent(
             .background(MaterialTheme.colorScheme.surface)
             .padding(horizontal = 14.dp, vertical = 16.dp),
     ) {
-        // Brand Header + New Chat
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -162,8 +173,8 @@ fun SidebarDrawerContent(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(11.dp))
                         .background(
                             Brush.linearGradient(
                                 listOf(
@@ -178,7 +189,7 @@ fun SidebarDrawerContent(
                         imageVector = Icons.Rounded.AutoAwesome,
                         contentDescription = null,
                         tint = Color.White,
-                        modifier = Modifier.size(19.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
                 Column {
@@ -202,7 +213,7 @@ fun SidebarDrawerContent(
                 modifier = Modifier.testTag("sidebar_new_chat_button"),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -223,7 +234,6 @@ fun SidebarDrawerContent(
 
         Spacer(Modifier.height(14.dp))
 
-        // Search Chats
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
@@ -278,7 +288,7 @@ fun SidebarDrawerContent(
                             .testTag("chat_session_item_${session.id}"),
                     ) {
                         Row(
-                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (session.isPinned) {
@@ -374,7 +384,6 @@ fun SidebarDrawerContent(
             modifier = Modifier.padding(vertical = 10.dp),
         )
 
-        // Smart Memory Entry
         Surface(
             onClick = onOpenMemories,
             shape = RoundedCornerShape(14.dp),
@@ -426,7 +435,6 @@ fun SidebarDrawerContent(
 
         Spacer(Modifier.height(8.dp))
 
-        // API Keys & Credits Entry
         Surface(
             onClick = onOpenProviders,
             shape = RoundedCornerShape(14.dp),
@@ -471,7 +479,6 @@ fun SidebarDrawerContent(
 
         Spacer(Modifier.height(10.dp))
 
-        // Dark / Light / System Toggle
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             ThemeMode.entries.forEachIndexed { index, mode ->
                 SegmentedButton(
@@ -533,14 +540,20 @@ fun ChatMessageBubble(
     message: ChatMessageEntity,
     isStreaming: Boolean,
     streamingOverrideText: String?,
+    isSpeakingThisMessage: Boolean,
     onSaveToMemory: (String) -> Unit,
     onRegenerate: () -> Unit,
+    onEditUserMessage: (String) -> Unit,
+    onSpeakToggle: (String) -> Unit,
+    onShareMessage: (String) -> Unit,
 ) {
     val isUser = message.role == "user"
     val attachments = remember(message.attachmentsJson) { message.parsedAttachments() }
     val displayText = if (isStreaming && streamingOverrideText != null) streamingOverrideText else message.content
     val clipboard = LocalClipboardManager.current
     var copiedMessage by remember { mutableStateOf(false) }
+    var showEditDialog by remember { mutableStateOf(false) }
+    var editDraft by remember(message.content) { mutableStateOf(message.content) }
 
     LaunchedEffect(copiedMessage) {
         if (copiedMessage) {
@@ -554,7 +567,6 @@ fun ChatMessageBubble(
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
     ) {
         if (isUser) {
-            // User Attachments
             if (attachments.isNotEmpty()) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -567,7 +579,7 @@ fun ChatMessageBubble(
             }
             if (displayText.isNotBlank()) {
                 Surface(
-                    shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
+                    shape = RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp),
                     color = MaterialTheme.colorScheme.primaryContainer,
                     modifier = Modifier.widthIn(max = 560.dp),
                 ) {
@@ -578,17 +590,48 @@ fun ChatMessageBubble(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
                     )
                 }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.padding(top = 2.dp),
+                ) {
+                    TextButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(displayText))
+                            copiedMessage = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (copiedMessage) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy prompt",
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (copiedMessage) "Copied" else "Copy", style = MaterialTheme.typography.labelSmall)
+                    }
+                    TextButton(
+                        onClick = {
+                            editDraft = displayText
+                            showEditDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Icon(Icons.Outlined.Edit, contentDescription = "Edit prompt", modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Edit", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
             }
         } else {
-            // Assistant Response Header
+            // Editorial Gemini/ChatGPT/Claude Assistant Header
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(bottom = 6.dp),
+                modifier = Modifier.padding(bottom = 8.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .size(26.dp)
+                        .size(28.dp)
                         .clip(CircleShape)
                         .background(
                             Brush.linearGradient(
@@ -604,7 +647,7 @@ fun ChatMessageBubble(
                         imageVector = if (message.isError) Icons.Rounded.ErrorOutline else Icons.Rounded.AutoAwesome,
                         contentDescription = null,
                         tint = Color.White,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(16.dp),
                     )
                 }
                 Text(
@@ -636,62 +679,61 @@ fun ChatMessageBubble(
                 }
             }
 
-            Surface(
-                shape = RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp),
-                color = if (message.isError) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f)
-                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(
-                    1.dp,
-                    if (message.isError) MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
-                    else MaterialTheme.colorScheme.outlineVariant,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    if (displayText.isBlank() && isStreaming) {
-                        Text(
-                            text = "Thinking...",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else {
-                        RichMarkdownContent(markdown = displayText)
-                    }
+            // Editorial response content (open canvas for normal replies, tinted alert card for errors)
+            val contentWrapperModifier = if (message.isError) {
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f))
+                    .padding(14.dp)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 4.dp, end = 4.dp)
+            }
 
-                    if (message.memorySavedNote.isNotBlank()) {
-                        Spacer(Modifier.height(10.dp))
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+            Column(modifier = contentWrapperModifier) {
+                if (displayText.isBlank() && isStreaming) {
+                    PulsingThinkingIndicator()
+                } else {
+                    RichMarkdownContent(markdown = displayText)
+                }
+
+                if (message.memorySavedNote.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Psychology,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = "Remembered: ${message.memorySavedNote}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Psychology,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Remembered: ${message.memorySavedNote}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
                         }
                     }
                 }
             }
 
-            // Action row under completed assistant response
             if (!isStreaming && displayText.isNotBlank()) {
                 Row(
-                    modifier = Modifier.padding(top = 4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(top = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     TextButton(
                         onClick = {
@@ -713,6 +755,21 @@ fun ChatMessageBubble(
                         )
                     }
                     TextButton(
+                        onClick = { onSpeakToggle(displayText) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isSpeakingThisMessage) Icons.Rounded.StopCircle else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = if (isSpeakingThisMessage) "Stop reading" else "Read aloud",
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (isSpeakingThisMessage) "Stop" else "Listen",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    TextButton(
                         onClick = { onSaveToMemory(displayText) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         modifier = Modifier.testTag("remember_message_button"),
@@ -724,6 +781,18 @@ fun ChatMessageBubble(
                         )
                         Spacer(Modifier.width(4.dp))
                         Text("Remember", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(
+                        onClick = { onShareMessage(displayText) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Share,
+                            contentDescription = "Share response",
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Share", style = MaterialTheme.typography.labelMedium)
                     }
                     TextButton(
                         onClick = onRegenerate,
@@ -739,7 +808,7 @@ fun ChatMessageBubble(
                         Text("Retry", style = MaterialTheme.typography.labelMedium)
                     }
                     if (message.tokenInfo.isNotBlank()) {
-                        Spacer(Modifier.weight(1f))
+                        Spacer(Modifier.width(8.dp))
                         Text(
                             text = message.tokenInfo,
                             style = MaterialTheme.typography.labelSmall,
@@ -750,6 +819,80 @@ fun ChatMessageBubble(
             }
         }
     }
+
+    if (showEditDialog) {
+        AlertDialog(
+            onDismissRequest = { showEditDialog = false },
+            title = { Text("Edit & Resend Prompt") },
+            text = {
+                OutlinedTextField(
+                    value = editDraft,
+                    onValueChange = { editDraft = it },
+                    minLines = 2,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showEditDialog = false
+                        onEditUserMessage(editDraft)
+                    },
+                    enabled = editDraft.isNotBlank(),
+                ) {
+                    Text("Resend")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun PulsingThinkingIndicator() {
+    val transition = rememberInfiniteTransition(label = "thinking")
+    val a1 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(550), RepeatMode.Reverse),
+        label = "d1",
+    )
+    val a2 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(550, delayMillis = 160), RepeatMode.Reverse),
+        label = "d2",
+    )
+    val a3 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(550, delayMillis = 320), RepeatMode.Reverse),
+        label = "d3",
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.padding(vertical = 6.dp),
+    ) {
+        listOf(a1, a2, a3).forEach { alpha ->
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .alpha(alpha)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary)
+            )
+        }
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = "Thinking…",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 }
 
 @Composable
@@ -757,6 +900,7 @@ fun AttachmentThumbnailCard(
     attachment: MediaAttachment,
     onRemove: (() -> Unit)?,
 ) {
+    val context = LocalContext.current
     var showPreview by remember { mutableStateOf(false) }
     val videoBitmap by produceState<Bitmap?>(initialValue = null, key1 = attachment.localPath) {
         if (attachment.kind == MediaKind.VIDEO) {
@@ -772,8 +916,15 @@ fun AttachmentThumbnailCard(
             .clickable { showPreview = true },
     ) {
         if (attachment.kind == MediaKind.IMAGE) {
+            val request = remember(attachment.localPath) {
+                ImageRequest.Builder(context)
+                    .data(File(attachment.localPath))
+                    .size(256)
+                    .crossfade(true)
+                    .build()
+            }
             AsyncImage(
-                model = File(attachment.localPath),
+                model = request,
                 contentDescription = attachment.displayName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
@@ -949,7 +1100,7 @@ fun ChatComposerBar(
     var showAttachMenu by remember { mutableStateOf(false) }
 
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(26.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         tonalElevation = 4.dp,
@@ -1156,7 +1307,7 @@ fun EmptyChatWelcomeView(
     ) {
         Box(
             modifier = Modifier
-                .size(92.dp)
+                .size(88.dp)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.surfaceVariant),
             contentAlignment = Alignment.Center,
@@ -1175,6 +1326,7 @@ fun EmptyChatWelcomeView(
             text = "How can I help you today?",
             style = MaterialTheme.typography.headlineMedium,
             color = MaterialTheme.colorScheme.onBackground,
+            textAlign = TextAlign.Center,
         )
 
         Spacer(Modifier.height(6.dp))
@@ -1183,10 +1335,11 @@ fun EmptyChatWelcomeView(
             text = if (activeProfile != null) {
                 "Connected to ${activeProfile.provider.displayName} • ${activeProfile.selectedModel}"
             } else {
-                "Connect any API key (Gemini, ChatGPT, Claude, OpenRouter, or 3rd-party)"
+                "Works with Gemini, ChatGPT, Claude, OpenRouter, DeepSeek, or any 3rd-party API"
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
         )
 
         if (activeProfile == null) {

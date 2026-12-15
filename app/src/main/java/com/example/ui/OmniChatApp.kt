@@ -1,8 +1,16 @@
 package com.example.ui
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,7 +18,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,10 +30,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Psychology
@@ -40,6 +49,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.PermanentDrawerSheet
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -48,20 +58,23 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.StreamingUiState
 import com.example.ui.components.ChatComposerBar
 import com.example.ui.components.ChatMessageBubble
 import com.example.ui.components.EmptyChatWelcomeView
@@ -71,9 +84,13 @@ import com.example.ui.screens.MemoriesScreen
 import com.example.ui.screens.ProvidersScreen
 import com.example.ui.theme.OmniChatTheme
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
     val activeSessionId by viewModel.activeSessionId.collectAsStateWithLifecycle()
@@ -82,9 +99,8 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
     val destination by viewModel.destination.collectAsStateWithLifecycle()
     val pendingAttachments by viewModel.pendingAttachments.collectAsStateWithLifecycle()
     val isAttachingMedia by viewModel.isAttachingMedia.collectAsStateWithLifecycle()
-    val isStreaming by viewModel.isStreaming.collectAsStateWithLifecycle()
-    val streamingMessageId by viewModel.streamingMessageId.collectAsStateWithLifecycle()
-    val streamingContent by viewModel.streamingContent.collectAsStateWithLifecycle()
+    val streamingState by viewModel.streamingState.collectAsStateWithLifecycle()
+    val draftText by viewModel.draftText.collectAsStateWithLifecycle()
     val isDetectingProvider by viewModel.isDetectingProvider.collectAsStateWithLifecycle()
     val detectionMessage by viewModel.detectionMessage.collectAsStateWithLifecycle()
 
@@ -92,6 +108,36 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { msg ->
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    // Built-in Android TextToSpeech for "Listen" on AI responses
+    var speakingMessageId by remember { mutableStateOf<String?>(null) }
+    var ttsReady by remember { mutableStateOf(false) }
+    val tts = remember(context) {
+        var instance: TextToSpeech? = null
+        instance = TextToSpeech(context.applicationContext) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                instance?.language = Locale.getDefault()
+                ttsReady = true
+            }
+        }
+        instance.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                speakingMessageId = null
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                speakingMessageId = null
+            }
+        })
+        instance
+    }
+    DisposableEffect(tts) {
+        onDispose {
+            tts.stop()
+            tts.shutdown()
         }
     }
 
@@ -148,6 +194,15 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
                 val scope = rememberCoroutineScope()
                 var showModelSheet by remember { mutableStateOf(false) }
 
+                // Keep drawer & app alive across Back button presses
+                BackHandler {
+                    if (drawerState.isOpen) {
+                        scope.launch { drawerState.close() }
+                    } else {
+                        activity?.moveTaskToBack(true)
+                    }
+                }
+
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val isWideScreen = maxWidth >= 840.dp
 
@@ -185,13 +240,15 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
                         ChatWorkspaceScaffold(
                             isWideScreen = isWideScreen,
                             activeProfile = prefs.activeProfile,
+                            activeSessionId = activeSessionId,
                             messages = messages,
+                            composerText = draftText,
+                            onComposerTextChange = viewModel::updateDraftText,
                             pendingAttachments = pendingAttachments,
                             isAttachingMedia = isAttachingMedia,
-                            isStreaming = isStreaming,
-                            streamingMessageId = streamingMessageId,
-                            streamingContent = streamingContent,
+                            streamingState = streamingState,
                             enabledMemoriesCount = enabledMemoriesCount,
+                            speakingMessageId = speakingMessageId,
                             snackbarHostState = snackbarHostState,
                             onOpenDrawer = { scope.launch { drawerState.open() } },
                             onNewChat = viewModel::startNewChat,
@@ -207,10 +264,28 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
                                 filePickerLauncher.launch(arrayOf("image/*", "video/*"))
                             },
                             onRemoveAttachment = viewModel::removePendingAttachment,
-                            onSendMessage = viewModel::sendMessage,
+                            onSendMessage = { text -> viewModel.sendMessage(text) },
                             onStopStreaming = viewModel::stopStreaming,
                             onSaveToMemory = viewModel::saveMessageToMemory,
                             onRegenerate = viewModel::regenerateFromMessage,
+                            onEditUserMessage = viewModel::editAndResendMessage,
+                            onSpeakToggle = { msgId, text ->
+                                if (speakingMessageId == msgId) {
+                                    tts.stop()
+                                    speakingMessageId = null
+                                } else if (ttsReady) {
+                                    speakingMessageId = msgId
+                                    val clean = text.replace("```", " ").take(3800)
+                                    tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, msgId)
+                                }
+                            },
+                            onShareMessage = { text ->
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, text)
+                                }
+                                context.startActivity(Intent.createChooser(shareIntent, "Share AI Response"))
+                            },
                         )
                     }
 
@@ -264,13 +339,15 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
 private fun ChatWorkspaceScaffold(
     isWideScreen: Boolean,
     activeProfile: com.example.data.model.ApiProfile?,
+    activeSessionId: String?,
     messages: List<com.example.data.local.ChatMessageEntity>,
+    composerText: String,
+    onComposerTextChange: (String) -> Unit,
     pendingAttachments: List<com.example.data.model.MediaAttachment>,
     isAttachingMedia: Boolean,
-    isStreaming: Boolean,
-    streamingMessageId: String?,
-    streamingContent: String,
+    streamingState: StreamingUiState,
     enabledMemoriesCount: Int,
+    speakingMessageId: String?,
     snackbarHostState: SnackbarHostState,
     onOpenDrawer: () -> Unit,
     onNewChat: () -> Unit,
@@ -284,12 +361,29 @@ private fun ChatWorkspaceScaffold(
     onStopStreaming: () -> Unit,
     onSaveToMemory: (String) -> Unit,
     onRegenerate: (com.example.data.local.ChatMessageEntity) -> Unit,
+    onEditUserMessage: (com.example.data.local.ChatMessageEntity, String) -> Unit,
+    onSpeakToggle: (String, String) -> Unit,
+    onShareMessage: (String) -> Unit,
 ) {
-    var composerText by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val isThisSessionStreaming = streamingState.isStreaming && streamingState.sessionId == activeSessionId
 
-    LaunchedEffect(messages.size, streamingContent.length) {
+    val showScrollToBottom by remember {
+        derivedStateOf {
+            messages.isNotEmpty() && listState.canScrollForward
+        }
+    }
+
+    // Smart auto-scroll: jump when a new message is added, and gently follow only if already near bottom
+    LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    LaunchedEffect(streamingState.content.length) {
+        if (isThisSessionStreaming && messages.isNotEmpty() && !listState.canScrollForward) {
             listState.scrollToItem(messages.lastIndex)
         }
     }
@@ -405,68 +499,96 @@ private fun ChatWorkspaceScaffold(
                     .widthIn(max = 860.dp)
                     .fillMaxWidth(),
             ) {
-                if (messages.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        EmptyChatWelcomeView(
-                            activeProfile = activeProfile,
-                            memoriesCount = enabledMemoriesCount,
-                            onOpenProviders = onOpenProviders,
-                            onStarterPromptClick = { prompt ->
-                                if (activeProfile == null) {
-                                    composerText = prompt
-                                    onOpenProviders()
-                                } else {
-                                    onSendMessage(prompt)
-                                }
-                            },
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                    ) {
-                        items(messages, key = { it.id }) { message ->
-                            val isThisStreaming = isStreaming && message.id == streamingMessageId
-                            ChatMessageBubble(
-                                message = message,
-                                isStreaming = isThisStreaming,
-                                streamingOverrideText = if (isThisStreaming) streamingContent else null,
-                                onSaveToMemory = onSaveToMemory,
-                                onRegenerate = { onRegenerate(message) },
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    if (messages.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            EmptyChatWelcomeView(
+                                activeProfile = activeProfile,
+                                memoriesCount = enabledMemoriesCount,
+                                onOpenProviders = onOpenProviders,
+                                onStarterPromptClick = { prompt ->
+                                    if (activeProfile == null) {
+                                        onComposerTextChange(prompt)
+                                        onOpenProviders()
+                                    } else {
+                                        onSendMessage(prompt)
+                                    }
+                                },
                             )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
+                        ) {
+                            items(messages, key = { it.id }) { message ->
+                                val isThisStreaming = isThisSessionStreaming && message.id == streamingState.messageId
+                                ChatMessageBubble(
+                                    message = message,
+                                    isStreaming = isThisStreaming,
+                                    streamingOverrideText = if (isThisStreaming) streamingState.content else null,
+                                    isSpeakingThisMessage = speakingMessageId == message.id,
+                                    onSaveToMemory = onSaveToMemory,
+                                    onRegenerate = { onRegenerate(message) },
+                                    onEditUserMessage = { edited -> onEditUserMessage(message, edited) },
+                                    onSpeakToggle = { txt -> onSpeakToggle(message.id, txt) },
+                                    onShareMessage = onShareMessage,
+                                )
+                            }
+                        }
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showScrollToBottom,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp),
+                        ) {
+                            SmallFloatingActionButton(
+                                onClick = {
+                                    scope.launch {
+                                        if (messages.isNotEmpty()) {
+                                            listState.animateScrollToItem(messages.lastIndex)
+                                        }
+                                    }
+                                },
+                                shape = CircleShape,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.primary,
+                            ) {
+                                Icon(Icons.Rounded.ArrowDownward, contentDescription = "Scroll to bottom")
+                            }
                         }
                     }
                 }
 
                 ChatComposerBar(
                     inputText = composerText,
-                    onInputChange = { composerText = it },
+                    onInputChange = onComposerTextChange,
                     pendingAttachments = pendingAttachments,
                     isAttachingMedia = isAttachingMedia,
-                    isStreaming = isStreaming,
+                    isStreaming = isThisSessionStreaming,
                     activeMemoriesCount = enabledMemoriesCount,
                     onPickPhotosAndVideos = onPickPhotosAndVideos,
                     onPickFiles = onPickFiles,
                     onRemoveAttachment = onRemoveAttachment,
-                    onSend = {
-                        val toSend = composerText
-                        composerText = ""
-                        onSendMessage(toSend)
-                    },
+                    onSend = { onSendMessage(composerText) },
                     onStop = onStopStreaming,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 )
             }
         }
     }
+}
+
+private tailrec fun android.content.Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is android.content.ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

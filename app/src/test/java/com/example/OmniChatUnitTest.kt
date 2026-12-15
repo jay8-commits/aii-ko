@@ -46,4 +46,21 @@ class OmniChatUnitTest {
         assertTrue(codeBlock.code.contains("println(\"Hello OmniChat\")"))
         assertTrue(blocks.any { it is MarkdownBlock.BulletItem && it.text == "Item one" })
     }
+
+    @Test
+    fun markdownParserHandlesHashPrefixesWithoutLooping() {
+        val md = """
+            #1 Priority item
+            #include <stdio.h>
+            ##### Level five heading
+            ####
+            Normal line
+        """.trimIndent()
+        val blocks = MarkdownParser.parse(md)
+        assertTrue(blocks.isNotEmpty())
+        val textCombined = blocks.filterIsInstance<MarkdownBlock.Paragraph>().joinToString("\n") { it.text }
+        assertTrue(textCombined.contains("#1 Priority item"))
+        assertTrue(textCombined.contains("#include <stdio.h>"))
+        assertTrue(textCombined.contains("Normal line"))
+    }
 }

@@ -13,6 +13,7 @@ import com.example.data.model.CreditBalanceInfo
 import com.example.data.model.ModelInfo
 import com.example.data.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,6 +26,8 @@ data class UserPreferencesState(
     val activeProfileId: String? = null,
     val autoMemoryEnabled: Boolean = true,
     val customSystemPrompt: String = "",
+    val lastActiveSessionId: String? = null,
+    val draftComposerText: String = "",
 ) {
     val activeProfile: ApiProfile?
         get() = profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
@@ -38,6 +41,8 @@ class PreferencesRepository(private val context: Context) {
         val ACTIVE_PROFILE_ID = stringPreferencesKey("active_profile_id")
         val AUTO_MEMORY = booleanPreferencesKey("auto_memory_enabled")
         val CUSTOM_SYSTEM_PROMPT = stringPreferencesKey("custom_system_prompt")
+        val LAST_ACTIVE_SESSION_ID = stringPreferencesKey("last_active_session_id")
+        val DRAFT_COMPOSER_TEXT = stringPreferencesKey("draft_composer_text")
     }
 
     val preferencesFlow: Flow<UserPreferencesState> = context.dataStore.data.map { prefs ->
@@ -48,14 +53,20 @@ class PreferencesRepository(private val context: Context) {
         val activeId = prefs[Keys.ACTIVE_PROFILE_ID]
         val autoMemory = prefs[Keys.AUTO_MEMORY] ?: true
         val systemPrompt = prefs[Keys.CUSTOM_SYSTEM_PROMPT] ?: ""
+        val lastSession = prefs[Keys.LAST_ACTIVE_SESSION_ID]?.takeIf { it.isNotBlank() }
+        val draftText = prefs[Keys.DRAFT_COMPOSER_TEXT] ?: ""
         UserPreferencesState(
             themeMode = theme,
             profiles = profiles,
             activeProfileId = activeId,
             autoMemoryEnabled = autoMemory,
             customSystemPrompt = systemPrompt,
+            lastActiveSessionId = lastSession,
+            draftComposerText = draftText,
         )
     }
+
+    suspend fun getInitialSnapshot(): UserPreferencesState = preferencesFlow.first()
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
@@ -67,6 +78,14 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setCustomSystemPrompt(prompt: String) {
         context.dataStore.edit { it[Keys.CUSTOM_SYSTEM_PROMPT] = prompt }
+    }
+
+    suspend fun setLastActiveSessionId(sessionId: String?) {
+        context.dataStore.edit { it[Keys.LAST_ACTIVE_SESSION_ID] = sessionId ?: "" }
+    }
+
+    suspend fun setDraftComposerText(text: String) {
+        context.dataStore.edit { it[Keys.DRAFT_COMPOSER_TEXT] = text }
     }
 
     suspend fun setActiveProfileId(profileId: String) {

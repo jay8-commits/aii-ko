@@ -4,6 +4,8 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ChatGenerationCoordinator
+import com.example.data.StreamingUiState
 import com.example.data.local.AppDatabase
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
@@ -17,11 +19,10 @@ import com.example.data.model.MediaAttachment
 import com.example.data.model.MemoryCategory
 import com.example.data.model.ThemeMode
 import com.example.data.remote.AiProviderService
-import com.example.data.remote.MemoryTagParser
-import com.example.data.remote.StreamEvent
 import com.example.data.repository.ChatRepository
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -47,6 +49,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = ChatRepository(db.chatSessionDao(), db.chatMessageDao(), db.memoryDao())
     private val prefsRepository = PreferencesRepository(application)
     private val aiService = AiProviderService()
+    private val coordinator = ChatGenerationCoordinator.getInstance(application)
 
     val preferences: StateFlow<UserPreferencesState> = prefsRepository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferencesState())
@@ -66,6 +69,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val streamingState: StateFlow<StreamingUiState> = coordinator.streamingState
+
+    val isStreaming: StateFlow<Boolean> = coordinator.streamingState
+        .map { it.isStreaming }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     private val _destination = MutableStateFlow<AppDestination>(AppDestination.Chat)
     val destination: StateFlow<AppDestination> = _destination.asStateFlow()
 
@@ -75,14 +84,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _isAttachingMedia = MutableStateFlow(false)
     val isAttachingMedia: StateFlow<Boolean> = _isAttachingMedia.asStateFlow()
 
-    private val _isStreaming = MutableStateFlow(false)
-    val isStreaming: StateFlow<Boolean> = _isStreaming.asStateFlow()
-
-    private val _streamingMessageId = MutableStateFlow<String?>(null)
-    val streamingMessageId: StateFlow<String?> = _streamingMessageId.asStateFlow()
-
-    private val _streamingContent = MutableStateFlow("")
-    val streamingContent: StateFlow<String> = _streamingContent.asStateFlow()
+    private val _draftText = MutableStateFlow("")
+    val draftText: StateFlow<String> = _draftText.asStateFlow()
 
     private val _isDetectingProvider = MutableStateFlow(false)
     val isDetectingProvider: StateFlow<Boolean> = _isDetectingProvider.asStateFlow()
@@ -93,23 +96,55 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents = _snackbarEvents.asSharedFlow()
 
-    private var activeStreamJob: Job? = null
+    private var draftSaveJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            val snapshot = prefsRepository.getInitialSnapshot()
+            if (snapshot.draftComposerText.isNotEmpty() && _draftText.value.isEmpty()) {
+                _draftText.value = snapshot.draftComposerText
+            }
+            val activeStreamSession = coordinator.streamingState.value.sessionId
+            val restoredId = activeStreamSession ?: snapshot.lastActiveSessionId
+            if (restoredId != null && _activeSessionId.value == null) {
+                val exists = repository.getSession(restoredId) != null
+                if (exists) {
+                    _activeSessionId.value = restoredId
+                    coordinator.repairInterruptedPlaceholders(restoredId)
+                }
+            }
+        }
+    }
 
     fun navigateTo(dest: AppDestination) {
         _destination.value = dest
     }
 
+    fun updateDraftText(newText: String) {
+        _draftText.value = newText
+        draftSaveJob?.cancel()
+        draftSaveJob = viewModelScope.launch {
+            delay(350L)
+            prefsRepository.setDraftComposerText(newText)
+        }
+    }
+
     fun startNewChat() {
-        stopStreaming()
         _activeSessionId.value = null
         _pendingAttachments.value = emptyList()
         _destination.value = AppDestination.Chat
+        viewModelScope.launch {
+            prefsRepository.setLastActiveSessionId(null)
+        }
     }
 
     fun selectSession(sessionId: String) {
-        stopStreaming()
         _activeSessionId.value = sessionId
         _destination.value = AppDestination.Chat
+        coordinator.repairInterruptedPlaceholders(sessionId)
+        viewModelScope.launch {
+            prefsRepository.setLastActiveSessionId(sessionId)
+        }
     }
 
     fun renameSession(sessionId: String, newTitle: String) {
@@ -129,6 +164,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (_activeSessionId.value == sessionId) {
                 _activeSessionId.value = null
+                prefsRepository.setLastActiveSessionId(null)
             }
             repository.deleteSession(sessionId)
         }
@@ -173,11 +209,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _pendingAttachments.value = _pendingAttachments.value.filterNot { it.id == id }
     }
 
-    fun clearPendingAttachments() {
-        _pendingAttachments.value = emptyList()
-    }
-
-    fun sendMessage(rawText: String) {
+    fun sendMessage(rawText: String = _draftText.value) {
         val text = rawText.trim()
         val attachments = _pendingAttachments.value
         if (text.isEmpty() && attachments.isEmpty()) return
@@ -190,8 +222,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         _pendingAttachments.value = emptyList()
+        _draftText.value = ""
 
         viewModelScope.launch {
+            prefsRepository.setDraftComposerText("")
             val now = System.currentTimeMillis()
             val sessionId = _activeSessionId.value ?: UUID.randomUUID().toString().also { newId ->
                 val autoTitle = buildSessionTitle(text, attachments)
@@ -206,9 +240,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
                 _activeSessionId.value = newId
+                prefsRepository.setLastActiveSessionId(newId)
             }
 
-            // Update session timestamp
             repository.getSession(sessionId)?.let { existing ->
                 repository.upsertSession(
                     existing.copy(
@@ -229,7 +263,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
             repository.upsertMessage(userMsg)
 
-            runAssistantResponse(sessionId = sessionId, profile = profile)
+            val prefs = preferences.value
+            coordinator.startGeneration(
+                sessionId = sessionId,
+                profile = profile,
+                autoMemoryEnabled = prefs.autoMemoryEnabled,
+                customSystemPrompt = prefs.customSystemPrompt,
+            )
         }
     }
 
@@ -237,122 +277,39 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val profile = preferences.value.activeProfile ?: return
         val sessionId = assistantMessage.sessionId
         viewModelScope.launch {
-            stopStreaming()
+            coordinator.stopGeneration()
             repository.deleteMessagesFrom(sessionId, assistantMessage.createdAt)
-            runAssistantResponse(sessionId = sessionId, profile = profile)
+            val prefs = preferences.value
+            coordinator.startGeneration(
+                sessionId = sessionId,
+                profile = profile,
+                autoMemoryEnabled = prefs.autoMemoryEnabled,
+                customSystemPrompt = prefs.customSystemPrompt,
+            )
         }
     }
 
-    private fun runAssistantResponse(sessionId: String, profile: ApiProfile) {
-        activeStreamJob?.cancel()
-        activeStreamJob = viewModelScope.launch {
-            val assistantId = UUID.randomUUID().toString()
-            val createdAt = System.currentTimeMillis()
-            _isStreaming.value = true
-            _streamingMessageId.value = assistantId
-            _streamingContent.value = ""
-
-            val history = repository.getMessagesOnce(sessionId)
-            val enabledMemories = repository.getEnabledMemories()
+    fun editAndResendMessage(userMessage: ChatMessageEntity, updatedText: String) {
+        val trimmed = updatedText.trim()
+        if (trimmed.isEmpty() && userMessage.parsedAttachments().isEmpty()) return
+        val profile = preferences.value.activeProfile ?: return
+        val sessionId = userMessage.sessionId
+        viewModelScope.launch {
+            coordinator.stopGeneration()
+            repository.deleteMessagesFrom(sessionId, userMessage.createdAt + 1L)
+            repository.upsertMessage(userMessage.copy(content = trimmed))
             val prefs = preferences.value
-
-            val placeholder = ChatMessageEntity(
-                id = assistantId,
+            coordinator.startGeneration(
                 sessionId = sessionId,
-                role = "assistant",
-                content = "",
-                modelUsed = profile.selectedModel,
-                providerName = profile.provider.shortName,
-                createdAt = createdAt,
-            )
-            repository.upsertMessage(placeholder)
-
-            val buffer = StringBuilder()
-            var tokenInfo = ""
-            var errorText: String? = null
-
-            aiService.streamChat(
                 profile = profile,
-                history = history,
-                memories = enabledMemories,
                 autoMemoryEnabled = prefs.autoMemoryEnabled,
                 customSystemPrompt = prefs.customSystemPrompt,
-            ).collect { event ->
-                when (event) {
-                    is StreamEvent.Delta -> {
-                        buffer.append(event.text)
-                        _streamingContent.value = MemoryTagParser.stripPartialStreamingTag(buffer.toString())
-                    }
-                    is StreamEvent.Meta -> {
-                        tokenInfo = listOf(event.tokenInfo, event.rateLimitNote)
-                            .filter { it.isNotBlank() }
-                            .joinToString(" • ")
-                    }
-                    StreamEvent.Completed -> Unit
-                    is StreamEvent.Error -> {
-                        errorText = event.message
-                    }
-                }
-            }
-
-            val parsed = MemoryTagParser.extract(buffer.toString())
-            val savedMemoryNotes = mutableListOf<String>()
-            if (prefs.autoMemoryEnabled) {
-                parsed.extractedMemories.forEach { (cat, fact) ->
-                    if (repository.addMemoryIfUnique(fact, cat)) {
-                        savedMemoryNotes.add(fact)
-                    }
-                }
-                if (savedMemoryNotes.isEmpty() && errorText == null) {
-                    val lastUserText = history.lastOrNull { it.role == "user" }?.content.orEmpty()
-                    extractExplicitRememberRequest(lastUserText)?.let { explicitFact ->
-                        if (repository.addMemoryIfUnique(explicitFact, MemoryCategory.NOTE.label)) {
-                            savedMemoryNotes.add(explicitFact)
-                        }
-                    }
-                }
-            }
-
-            val finalContent = when {
-                parsed.cleanDisplayText.isNotBlank() -> parsed.cleanDisplayText
-                errorText != null -> errorText!!
-                else -> "No response received from provider."
-            }
-
-            repository.upsertMessage(
-                placeholder.copy(
-                    content = finalContent,
-                    tokenInfo = tokenInfo,
-                    memorySavedNote = savedMemoryNotes.joinToString(" • "),
-                    isError = errorText != null && parsed.cleanDisplayText.isBlank(),
-                )
             )
-
-            _isStreaming.value = false
-            _streamingMessageId.value = null
-            _streamingContent.value = ""
         }
     }
 
     fun stopStreaming() {
-        activeStreamJob?.cancel()
-        activeStreamJob = null
-        val currentId = _streamingMessageId.value
-        val currentSession = _activeSessionId.value
-        val partial = _streamingContent.value
-        if (currentId != null && currentSession != null) {
-            viewModelScope.launch {
-                val existing = repository.getMessagesOnce(currentSession).firstOrNull { it.id == currentId }
-                if (existing != null) {
-                    repository.upsertMessage(
-                        existing.copy(content = partial.ifBlank { "Generation stopped." })
-                    )
-                }
-            }
-        }
-        _isStreaming.value = false
-        _streamingMessageId.value = null
-        _streamingContent.value = ""
+        coordinator.stopGeneration()
     }
 
     fun saveAndVerifyProfile(
@@ -500,23 +457,5 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (images > 0 && videos > 0) append(" & ")
             if (videos > 0) append("$videos video${if (videos > 1) "s" else ""}")
         }.ifBlank { "New Chat" }
-    }
-
-    private fun extractExplicitRememberRequest(userText: String): String? {
-        val trimmed = userText.trim()
-        if (trimmed.length < 12) return null
-        val triggers = listOf(
-            Regex("""^(?:please\s+)?remember\s+(?:that\s+)?(.+)$""", RegexOption.IGNORE_CASE),
-            Regex("""^(?:pakitandaan|tandaan\s+mo|wag\s+mong\s+kalimutan|huwag\s+mong\s+kakalimutan)\s+(?:na\s+)?(.+)$""", RegexOption.IGNORE_CASE),
-            Regex("""^save\s+(?:this\s+)?to\s+memory[:\s]+(.+)$""", RegexOption.IGNORE_CASE),
-        )
-        for (pattern in triggers) {
-            val match = pattern.find(trimmed)
-            val captured = match?.groupValues?.getOrNull(1)?.trim()
-            if (!captured.isNullOrBlank() && captured.length >= 4) {
-                return captured.take(240)
-            }
-        }
-        return null
     }
 }
