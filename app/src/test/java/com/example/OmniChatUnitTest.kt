@@ -63,4 +63,18 @@ class OmniChatUnitTest {
         assertTrue(textCombined.contains("#include <stdio.h>"))
         assertTrue(textCombined.contains("Normal line"))
     }
+
+    @Test
+    fun attachmentKindSupportsDocumentEnum() {
+        val doc = com.example.data.model.MediaAttachment(
+            id = "doc-1",
+            localPath = "/tmp/Main.kt",
+            displayName = "Main.kt",
+            mimeType = "text/plain",
+            kind = com.example.data.model.MediaKind.DOCUMENT,
+            sizeBytes = 1024L,
+        )
+        assertEquals(com.example.data.model.MediaKind.DOCUMENT, doc.kind)
+        assertEquals("Main.kt", doc.displayName)
+    }
 }

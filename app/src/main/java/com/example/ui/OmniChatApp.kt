@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Activity
 import android.content.Intent
+import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.activity.compose.BackHandler
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,6 +35,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -153,6 +156,30 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
         viewModel.attachMediaUris(uris)
     }
 
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        viewModel.attachMediaUris(uris)
+    }
+
+    val voiceScope = rememberCoroutineScope()
+    val voiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (spoken.isNotBlank()) {
+                val current = viewModel.draftText.value
+                val updated = if (current.isBlank()) spoken else "${current.trimEnd()} $spoken"
+                viewModel.updateDraftText(updated)
+            }
+        }
+    }
+
     OmniChatTheme(themeMode = prefs.themeMode) {
         when (destination) {
             AppDestination.Providers -> {
@@ -263,6 +290,62 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
                             onPickFiles = {
                                 filePickerLauncher.launch(arrayOf("image/*", "video/*"))
                             },
+                            onPickDocuments = {
+                                documentPickerLauncher.launch(
+                                    arrayOf(
+                                        "text/*",
+                                        "application/json",
+                                        "application/xml",
+                                        "application/javascript",
+                                        "*/*",
+                                    )
+                                )
+                            },
+                            onVoiceInput = {
+                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                    putExtra(
+                                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                                    )
+                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak your message...")
+                                }
+                                runCatching {
+                                    voiceLauncher.launch(intent)
+                                }.onFailure {
+                                    voiceScope.launch {
+                                        snackbarHostState.showSnackbar("Voice input is unavailable on this device.")
+                                    }
+                                }
+                            },
+                            onExportChat = {
+                                val exportMarkdown = buildString {
+                                    appendLine("# OmniChat Conversation")
+                                    appendLine()
+                                    messages.forEach { msg ->
+                                        val speaker = if (msg.role == "user") {
+                                            "You"
+                                        } else {
+                                            val modelPart = msg.modelUsed.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                                            "${msg.providerName.ifBlank { "OmniChat" }}$modelPart"
+                                        }
+                                        appendLine("### $speaker")
+                                        val atts = msg.parsedAttachments()
+                                        if (atts.isNotEmpty()) {
+                                            appendLine("_Attachments: ${atts.joinToString { it.displayName }}_")
+                                        }
+                                        if (msg.content.isNotBlank()) {
+                                            appendLine(msg.content)
+                                        }
+                                        appendLine()
+                                    }
+                                }.trim()
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "OmniChat Export")
+                                    putExtra(Intent.EXTRA_TEXT, exportMarkdown)
+                                }
+                                context.startActivity(Intent.createChooser(shareIntent, "Export Chat as Markdown"))
+                            },
                             onRemoveAttachment = viewModel::removePendingAttachment,
                             onSendMessage = { text -> viewModel.sendMessage(text) },
                             onStopStreaming = viewModel::stopStreaming,
@@ -356,6 +439,9 @@ private fun ChatWorkspaceScaffold(
     onOpenProviders: () -> Unit,
     onPickPhotosAndVideos: () -> Unit,
     onPickFiles: () -> Unit,
+    onPickDocuments: () -> Unit,
+    onVoiceInput: () -> Unit,
+    onExportChat: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onSendMessage: (String) -> Unit,
     onStopStreaming: () -> Unit,
@@ -466,6 +552,17 @@ private fun ChatWorkspaceScaffold(
                             }
                         }
                     }
+                    if (messages.isNotEmpty()) {
+                        IconButton(
+                            onClick = onExportChat,
+                            modifier = Modifier.testTag("export_chat_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Share,
+                                contentDescription = "Export chat",
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onOpenMemories,
                         modifier = Modifier.testTag("top_memories_button"),
@@ -490,7 +587,8 @@ private fun ChatWorkspaceScaffold(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding),
             contentAlignment = Alignment.TopCenter,
         ) {
             Column(
@@ -501,24 +599,19 @@ private fun ChatWorkspaceScaffold(
             ) {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     if (messages.isEmpty()) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            EmptyChatWelcomeView(
-                                activeProfile = activeProfile,
-                                memoriesCount = enabledMemoriesCount,
-                                onOpenProviders = onOpenProviders,
-                                onStarterPromptClick = { prompt ->
-                                    if (activeProfile == null) {
-                                        onComposerTextChange(prompt)
-                                        onOpenProviders()
-                                    } else {
-                                        onSendMessage(prompt)
-                                    }
-                                },
-                            )
-                        }
+                        EmptyChatWelcomeView(
+                            activeProfile = activeProfile,
+                            memoriesCount = enabledMemoriesCount,
+                            onOpenProviders = onOpenProviders,
+                            onStarterPromptClick = { prompt ->
+                                if (activeProfile == null) {
+                                    onComposerTextChange(prompt)
+                                    onOpenProviders()
+                                } else {
+                                    onSendMessage(prompt)
+                                }
+                            },
+                        )
                     } else {
                         LazyColumn(
                             state = listState,
@@ -577,10 +670,12 @@ private fun ChatWorkspaceScaffold(
                     activeMemoriesCount = enabledMemoriesCount,
                     onPickPhotosAndVideos = onPickPhotosAndVideos,
                     onPickFiles = onPickFiles,
+                    onPickDocuments = onPickDocuments,
+                    onVoiceInput = onVoiceInput,
                     onRemoveAttachment = onRemoveAttachment,
                     onSend = { onSendMessage(composerText) },
                     onStop = onStopStreaming,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }
         }

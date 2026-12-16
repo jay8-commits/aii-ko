@@ -707,51 +707,63 @@ class AiProviderService {
             }
 
             for (att in attachments) {
-                if (att.kind == MediaKind.IMAGE) {
-                    val b64 = MediaProcessor.encodeImageToBase64(att.localPath, maxImgDim)
-                    if (b64 != null) {
-                        parts.put(
-                            JSONObject().put(
-                                "inlineData",
-                                JSONObject().put("mimeType", "image/jpeg").put("data", b64)
-                            )
-                        )
-                    }
-                } else {
-                    val file = File(att.localPath)
-                    if (file.exists()) {
-                        if (file.length() <= 12L * 1024L * 1024L) {
-                            val bytes = file.readBytes()
-                            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                when (att.kind) {
+                    MediaKind.IMAGE -> {
+                        val b64 = MediaProcessor.encodeImageToBase64(att.localPath, maxImgDim)
+                        if (b64 != null) {
                             parts.put(
                                 JSONObject().put(
                                     "inlineData",
-                                    JSONObject().put("mimeType", att.mimeType.ifBlank { "video/mp4" }).put("data", b64)
+                                    JSONObject().put("mimeType", "image/jpeg").put("data", b64)
                                 )
                             )
-                        } else {
-                            val uploaded = uploadToGeminiFilesApi(base, apiKey, file, att.mimeType)
-                            if (uploaded != null) {
+                        }
+                    }
+                    MediaKind.DOCUMENT -> {
+                        val docText = MediaProcessor.readDocumentText(att.localPath)
+                        parts.put(
+                            JSONObject().put(
+                                "text",
+                                "[Attached file: ${att.displayName}]\n```\n$docText\n```"
+                            )
+                        )
+                    }
+                    MediaKind.VIDEO -> {
+                        val file = File(att.localPath)
+                        if (file.exists()) {
+                            if (file.length() <= 12L * 1024L * 1024L) {
+                                val bytes = file.readBytes()
+                                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
                                 parts.put(
                                     JSONObject().put(
-                                        "fileData",
-                                        JSONObject().put("mimeType", att.mimeType.ifBlank { "video/mp4" }).put("fileUri", uploaded)
+                                        "inlineData",
+                                        JSONObject().put("mimeType", att.mimeType.ifBlank { "video/mp4" }).put("data", b64)
                                     )
                                 )
                             } else {
-                                val frames = MediaProcessor.extractVideoKeyframesBase64(
-                                    att.localPath,
-                                    maxFrames = framesPerVideo,
-                                    maxDimension = maxImgDim,
-                                )
-                                parts.put(JSONObject().put("text", "[Video ${att.displayName} keyframes:]"))
-                                frames.forEach { kf ->
+                                val uploaded = uploadToGeminiFilesApi(base, apiKey, file, att.mimeType)
+                                if (uploaded != null) {
                                     parts.put(
                                         JSONObject().put(
-                                            "inlineData",
-                                            JSONObject().put("mimeType", "image/jpeg").put("data", kf.base64Jpeg)
+                                            "fileData",
+                                            JSONObject().put("mimeType", att.mimeType.ifBlank { "video/mp4" }).put("fileUri", uploaded)
                                         )
                                     )
+                                } else {
+                                    val frames = MediaProcessor.extractVideoKeyframesBase64(
+                                        att.localPath,
+                                        maxFrames = framesPerVideo,
+                                        maxDimension = maxImgDim,
+                                    )
+                                    parts.put(JSONObject().put("text", "[Video ${att.displayName} keyframes:]"))
+                                    frames.forEach { kf ->
+                                        parts.put(
+                                            JSONObject().put(
+                                                "inlineData",
+                                                JSONObject().put("mimeType", "image/jpeg").put("data", kf.base64Jpeg)
+                                            )
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1113,61 +1125,72 @@ class AiProviderService {
         }
 
         for (att in attachments) {
-            if (att.kind == MediaKind.IMAGE) {
-                val b64 = MediaProcessor.encodeImageToBase64(att.localPath, maxImgDim) ?: continue
-                if (isAnthropic) {
-                    targetArray.put(
-                        JSONObject()
-                            .put("type", "image")
-                            .put(
-                                "source",
-                                JSONObject()
-                                    .put("type", "base64")
-                                    .put("media_type", "image/jpeg")
-                                    .put("data", b64)
-                            )
-                    )
-                } else {
-                    targetArray.put(
-                        JSONObject()
-                            .put("type", "image_url")
-                            .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
-                    )
+            when (att.kind) {
+                MediaKind.IMAGE -> {
+                    val b64 = MediaProcessor.encodeImageToBase64(att.localPath, maxImgDim) ?: continue
+                    if (isAnthropic) {
+                        targetArray.put(
+                            JSONObject()
+                                .put("type", "image")
+                                .put(
+                                    "source",
+                                    JSONObject()
+                                        .put("type", "base64")
+                                        .put("media_type", "image/jpeg")
+                                        .put("data", b64)
+                                )
+                        )
+                    } else {
+                        targetArray.put(
+                            JSONObject()
+                                .put("type", "image_url")
+                                .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
+                        )
+                    }
                 }
-            } else {
-                val keyframes = MediaProcessor.extractVideoKeyframesBase64(
-                    att.localPath,
-                    maxFrames = framesPerVideo,
-                    maxDimension = maxImgDim,
-                )
-                if (keyframes.isNotEmpty()) {
+                MediaKind.DOCUMENT -> {
+                    val docText = MediaProcessor.readDocumentText(att.localPath)
                     targetArray.put(
                         JSONObject()
                             .put("type", "text")
-                            .put(
-                                "text",
-                                "[Attached video '${att.displayName}' (${MediaProcessor.formatDuration(att.durationMs)}), represented by ${keyframes.size} chronological keyframes:]"
-                            )
+                            .put("text", "[Attached file: ${att.displayName}]\n```\n$docText\n```")
                     )
-                    for (kf in keyframes) {
-                        if (isAnthropic) {
-                            targetArray.put(
-                                JSONObject()
-                                    .put("type", "image")
-                                    .put(
-                                        "source",
-                                        JSONObject()
-                                            .put("type", "base64")
-                                            .put("media_type", "image/jpeg")
-                                            .put("data", kf.base64Jpeg)
-                                    )
-                            )
-                        } else {
-                            targetArray.put(
-                                JSONObject()
-                                    .put("type", "image_url")
-                                    .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,${kf.base64Jpeg}"))
-                            )
+                }
+                MediaKind.VIDEO -> {
+                    val keyframes = MediaProcessor.extractVideoKeyframesBase64(
+                        att.localPath,
+                        maxFrames = framesPerVideo,
+                        maxDimension = maxImgDim,
+                    )
+                    if (keyframes.isNotEmpty()) {
+                        targetArray.put(
+                            JSONObject()
+                                .put("type", "text")
+                                .put(
+                                    "text",
+                                    "[Attached video '${att.displayName}' (${MediaProcessor.formatDuration(att.durationMs)}), represented by ${keyframes.size} chronological keyframes:]"
+                                )
+                        )
+                        for (kf in keyframes) {
+                            if (isAnthropic) {
+                                targetArray.put(
+                                    JSONObject()
+                                        .put("type", "image")
+                                        .put(
+                                            "source",
+                                            JSONObject()
+                                                .put("type", "base64")
+                                                .put("media_type", "image/jpeg")
+                                                .put("data", kf.base64Jpeg)
+                                        )
+                                )
+                            } else {
+                                targetArray.put(
+                                    JSONObject()
+                                        .put("type", "image_url")
+                                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,${kf.base64Jpeg}"))
+                                )
+                            }
                         }
                     }
                 }

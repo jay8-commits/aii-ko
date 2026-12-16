@@ -49,9 +49,18 @@ object MediaProcessor {
                     ?: guessMimeTypeFromName(displayName)
                     ?: "application/octet-stream"
 
-                val kind = if (mimeType.startsWith("video/")) MediaKind.VIDEO else MediaKind.IMAGE
+                val kind = when {
+                    mimeType.startsWith("video/") -> MediaKind.VIDEO
+                    mimeType.startsWith("image/") -> MediaKind.IMAGE
+                    else -> MediaKind.DOCUMENT
+                }
                 val dir = File(context.filesDir, "attachments").apply { mkdirs() }
-                val safeExt = displayName.substringAfterLast('.', if (kind == MediaKind.VIDEO) "mp4" else "jpg")
+                val defaultExt = when (kind) {
+                    MediaKind.VIDEO -> "mp4"
+                    MediaKind.IMAGE -> "jpg"
+                    MediaKind.DOCUMENT -> "txt"
+                }
+                val safeExt = displayName.substringAfterLast('.', defaultExt)
                 val id = UUID.randomUUID().toString()
                 val destFile = File(dir, "${id}.$safeExt")
 
@@ -83,6 +92,26 @@ object MediaProcessor {
             }.getOrNull()
         }
 
+    suspend fun readDocumentText(path: String, maxChars: Int = 60_000): String =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val file = File(path)
+                if (!file.exists()) return@runCatching "[File missing]"
+                val bytes = file.inputStream().use { input ->
+                    val cap = (maxChars * 2).coerceAtMost(256 * 1024)
+                    val buf = ByteArray(cap)
+                    val read = input.read(buf)
+                    if (read <= 0) ByteArray(0) else buf.copyOf(read)
+                }
+                val text = bytes.toString(Charsets.UTF_8)
+                if (text.length > maxChars) {
+                    text.take(maxChars) + "\n... [truncated]"
+                } else {
+                    text
+                }
+            }.getOrElse { "[Could not read file]" }
+        }
+
     private fun guessMimeTypeFromName(name: String): String? {
         return when (name.substringAfterLast('.', "").lowercase()) {
             "mp4", "m4v" -> "video/mp4"
@@ -94,6 +123,7 @@ object MediaProcessor {
             "webp" -> "image/webp"
             "gif" -> "image/gif"
             "jpg", "jpeg" -> "image/jpeg"
+            "txt", "md", "kt", "kts", "java", "py", "js", "ts", "json", "xml", "yml", "yaml", "csv", "log", "html", "css", "sh" -> "text/plain"
             else -> null
         }
     }

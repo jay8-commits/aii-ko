@@ -129,6 +129,7 @@ data class ApiProfile(
 enum class MediaKind {
     IMAGE,
     VIDEO,
+    DOCUMENT,
 }
 
 data class MediaAttachment(

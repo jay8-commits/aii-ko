@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,8 +22,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -51,10 +51,12 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
@@ -907,6 +909,11 @@ fun AttachmentThumbnailCard(
             value = MediaProcessor.loadVideoThumbnailBitmap(attachment.localPath)
         }
     }
+    val documentSnippet by produceState(initialValue = "", key1 = attachment.localPath, key2 = showPreview) {
+        if (attachment.kind == MediaKind.DOCUMENT && showPreview) {
+            value = MediaProcessor.readDocumentText(attachment.localPath, maxChars = 8_000)
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -915,67 +922,111 @@ fun AttachmentThumbnailCard(
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .clickable { showPreview = true },
     ) {
-        if (attachment.kind == MediaKind.IMAGE) {
-            val request = remember(attachment.localPath) {
-                ImageRequest.Builder(context)
-                    .data(File(attachment.localPath))
-                    .size(256)
-                    .crossfade(true)
-                    .build()
-            }
-            AsyncImage(
-                model = request,
-                contentDescription = attachment.displayName,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            val bmp = videoBitmap
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
+        when (attachment.kind) {
+            MediaKind.IMAGE -> {
+                val request = remember(attachment.localPath) {
+                    ImageRequest.Builder(context)
+                        .data(File(attachment.localPath))
+                        .size(256)
+                        .crossfade(true)
+                        .build()
+                }
+                AsyncImage(
+                    model = request,
                     contentDescription = attachment.displayName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
-            } else {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            }
+
+            MediaKind.VIDEO -> {
+                val bmp = videoBitmap
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = attachment.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Videocam,
+                            contentDescription = "Video",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(28.dp),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.6f)),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(
-                        imageVector = Icons.Rounded.Videocam,
-                        contentDescription = "Video",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(28.dp),
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color.Black.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(4.dp),
+                ) {
+                    Text(
+                        text = if (attachment.durationMs > 0) MediaProcessor.formatDuration(attachment.durationMs) else "VIDEO",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                     )
                 }
             }
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.6f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = Color.Black.copy(alpha = 0.72f),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(4.dp),
-            ) {
-                Text(
-                    text = if (attachment.durationMs > 0) MediaProcessor.formatDuration(attachment.durationMs) else "VIDEO",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White,
-                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                )
+
+            MediaKind.DOCUMENT -> {
+                val ext = attachment.displayName.substringAfterLast('.', "FILE").uppercase().take(5)
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Description,
+                            contentDescription = "Document",
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Text(
+                                text = ext,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = attachment.displayName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
 
@@ -1042,37 +1093,60 @@ fun AttachmentThumbnailCard(
                             .fillMaxWidth()
                             .height(320.dp)
                             .clip(RoundedCornerShape(14.dp))
-                            .background(Color.Black),
+                            .background(
+                                if (attachment.kind == MediaKind.DOCUMENT) MaterialTheme.colorScheme.surfaceVariant
+                                else Color.Black
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (attachment.kind == MediaKind.IMAGE) {
-                            AsyncImage(
-                                model = File(attachment.localPath),
-                                contentDescription = attachment.displayName,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        } else {
-                            val bmp = videoBitmap
-                            if (bmp != null) {
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
+                        when (attachment.kind) {
+                            MediaKind.IMAGE -> {
+                                AsyncImage(
+                                    model = File(attachment.localPath),
                                     contentDescription = attachment.displayName,
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             }
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = Color.Black.copy(alpha = 0.7f),
-                                modifier = Modifier.align(Alignment.BottomCenter).padding(10.dp),
-                            ) {
-                                Text(
-                                    text = "Video ready for AI analysis",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                )
+
+                            MediaKind.VIDEO -> {
+                                val bmp = videoBitmap
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = attachment.displayName,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color.Black.copy(alpha = 0.7f),
+                                    modifier = Modifier.align(Alignment.BottomCenter).padding(10.dp),
+                                ) {
+                                    Text(
+                                        text = "Video ready for AI analysis",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+
+                            MediaKind.DOCUMENT -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(12.dp),
+                                ) {
+                                    Text(
+                                        text = documentSnippet.ifBlank { "Loading file preview..." },
+                                        fontFamily = MonospaceFontFamily,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1092,6 +1166,8 @@ fun ChatComposerBar(
     activeMemoriesCount: Int,
     onPickPhotosAndVideos: () -> Unit,
     onPickFiles: () -> Unit,
+    onPickDocuments: () -> Unit,
+    onVoiceInput: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -1104,10 +1180,7 @@ fun ChatComposerBar(
         color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         tonalElevation = 4.dp,
-        modifier = modifier
-            .fillMaxWidth()
-            .imePadding()
-            .navigationBarsPadding(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(10.dp)) {
             AnimatedVisibility(visible = pendingAttachments.isNotEmpty() || isAttachingMedia) {
@@ -1119,12 +1192,16 @@ fun ChatComposerBar(
                     ) {
                         val imgCount = pendingAttachments.count { it.kind == MediaKind.IMAGE }
                         val vidCount = pendingAttachments.count { it.kind == MediaKind.VIDEO }
+                        val docCount = pendingAttachments.count { it.kind == MediaKind.DOCUMENT }
+                        val summaryParts = buildList {
+                            if (imgCount > 0) add("$imgCount image${if (imgCount > 1) "s" else ""}")
+                            if (vidCount > 0) add("$vidCount video${if (vidCount > 1) "s" else ""}")
+                            if (docCount > 0) add("$docCount file${if (docCount > 1) "s" else ""}")
+                        }
                         Text(
                             text = buildString {
                                 append("Attached (no limit): ")
-                                if (imgCount > 0) append("$imgCount image${if (imgCount > 1) "s" else ""}")
-                                if (imgCount > 0 && vidCount > 0) append(", ")
-                                if (vidCount > 0) append("$vidCount video${if (vidCount > 1) "s" else ""}")
+                                append(summaryParts.joinToString(", "))
                                 if (isAttachingMedia) append(" • loading...")
                             },
                             style = MaterialTheme.typography.labelMedium,
@@ -1172,16 +1249,16 @@ fun ChatComposerBar(
 
             Row(
                 verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Box {
                     IconButton(
                         onClick = { showAttachMenu = true },
-                        modifier = Modifier.testTag("attach_media_button"),
+                        modifier = Modifier.size(48.dp).testTag("attach_media_button"),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.AddPhotoAlternate,
-                            contentDescription = "Attach photos or videos",
+                            contentDescription = "Attach media or files",
                             tint = MaterialTheme.colorScheme.primary,
                         )
                     }
@@ -1203,6 +1280,14 @@ fun ChatComposerBar(
                             onClick = {
                                 showAttachMenu = false
                                 onPickFiles()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Documents & Code Files") },
+                            leadingIcon = { Icon(Icons.Rounded.Description, contentDescription = null) },
+                            onClick = {
+                                showAttachMenu = false
+                                onPickDocuments()
                             },
                         )
                     }
@@ -1251,6 +1336,19 @@ fun ChatComposerBar(
                         },
                 )
 
+                if (!isStreaming) {
+                    IconButton(
+                        onClick = onVoiceInput,
+                        modifier = Modifier.size(48.dp).testTag("voice_input_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "Voice input",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
                 val canSend = inputText.isNotBlank() || pendingAttachments.isNotEmpty()
                 Surface(
                     onClick = {
@@ -1295,131 +1393,140 @@ fun EmptyChatWelcomeView(
             "Give me a clean, copy-paste Python & Kotlin HTTP API example",
             "Remember that I prefer concise answers with Tagalog explanations",
             "Compare Gemini, ChatGPT, and Claude strengths for coding",
-            "Analyze the photos or videos I attach step by step",
+            "Analyze the photos, videos, or code files I attach step by step",
         )
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Box(
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val isCompactHeight = maxHeight < 390.dp
+
+        Column(
             modifier = Modifier
-                .size(88.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center,
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = if (isCompactHeight) 10.dp else 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = if (isCompactHeight) Arrangement.Top else Arrangement.Center,
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_omni_hero_1797370054384),
-                contentDescription = "OmniChat AI Emblem",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        Spacer(Modifier.height(16.dp))
-
-        Text(
-            text = "How can I help you today?",
-            style = MaterialTheme.typography.headlineMedium,
-            color = MaterialTheme.colorScheme.onBackground,
-            textAlign = TextAlign.Center,
-        )
-
-        Spacer(Modifier.height(6.dp))
-
-        Text(
-            text = if (activeProfile != null) {
-                "Connected to ${activeProfile.provider.displayName} • ${activeProfile.selectedModel}"
-            } else {
-                "Works with Gemini, ChatGPT, Claude, OpenRouter, DeepSeek, or any 3rd-party API"
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
-
-        if (activeProfile == null) {
-            Spacer(Modifier.height(16.dp))
-            Button(
-                onClick = onOpenProviders,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.testTag("welcome_add_api_key_button"),
-            ) {
-                Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Add API Key to Start")
-            }
-        } else if (activeProfile.creditInfo != null) {
-            Spacer(Modifier.height(12.dp))
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                onClick = onOpenProviders,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AccountBalanceWallet,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.tertiary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = activeProfile.creditInfo.balanceDisplay,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    if (memoriesCount > 0) {
-                        Text(
-                            text = "• $memoriesCount memories active",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.secondary,
+            AnimatedVisibility(visible = !isCompactHeight) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        modifier = Modifier
+                            .size(84.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.img_omni_hero_1797370054384),
+                            contentDescription = "OmniChat AI Emblem",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
                         )
+                    }
+                    Spacer(Modifier.height(14.dp))
+                }
+            }
+
+            Text(
+                text = "How can I help you today?",
+                style = if (isCompactHeight) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+                textAlign = TextAlign.Center,
+            )
+
+            Spacer(Modifier.height(6.dp))
+
+            Text(
+                text = if (activeProfile != null) {
+                    "Connected to ${activeProfile.provider.displayName} • ${activeProfile.selectedModel}"
+                } else {
+                    "Works with Gemini, ChatGPT, Claude, OpenRouter, DeepSeek, or any 3rd-party API"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+
+            if (activeProfile == null) {
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    onClick = onOpenProviders,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.testTag("welcome_add_api_key_button"),
+                ) {
+                    Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add API Key to Start")
+                }
+            } else if (activeProfile.creditInfo != null) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    onClick = onOpenProviders,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountBalanceWallet,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = activeProfile.creditInfo.balanceDisplay,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (memoriesCount > 0) {
+                            Text(
+                                text = "• $memoriesCount memories active",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(if (isCompactHeight) 14.dp else 22.dp))
 
-        Column(
-            modifier = Modifier.widthIn(max = 580.dp).fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            starters.forEachIndexed { idx, prompt ->
-                Surface(
-                    onClick = { onStarterPromptClick(prompt) },
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("starter_prompt_$idx"),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            Column(
+                modifier = Modifier.widthIn(max = 580.dp).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                starters.forEachIndexed { idx, prompt ->
+                    Surface(
+                        onClick = { onStarterPromptClick(prompt) },
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("starter_prompt_$idx"),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = prompt,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = if (isCompactHeight) 10.dp else 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = prompt,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                     }
                 }
             }
