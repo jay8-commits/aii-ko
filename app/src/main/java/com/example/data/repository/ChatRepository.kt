@@ -30,6 +30,21 @@ class ChatRepository(
     suspend fun upsertSession(session: ChatSessionEntity) =
         sessionDao.upsertSession(session)
 
+    suspend fun ensureSessionAndRecordActivity(session: ChatSessionEntity) {
+        val inserted = sessionDao.insertSessionIfAbsent(session)
+        if (inserted == -1L) {
+            sessionDao.updateSessionActivity(
+                sessionId = session.id,
+                providerName = session.providerName,
+                modelId = session.modelId,
+                updatedAt = session.updatedAt,
+            )
+        }
+    }
+
+    suspend fun updateSessionTimestamp(sessionId: String, updatedAt: Long = System.currentTimeMillis()) =
+        sessionDao.updateTimestamp(sessionId, updatedAt)
+
     suspend fun renameSession(sessionId: String, title: String) =
         sessionDao.updateTitle(sessionId, title.trim(), System.currentTimeMillis())
 

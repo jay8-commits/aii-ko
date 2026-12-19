@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -15,8 +16,18 @@ interface ChatSessionDao {
     @Query("SELECT * FROM chat_sessions WHERE id = :sessionId LIMIT 1")
     suspend fun getSessionById(sessionId: String): ChatSessionEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // Uses @Upsert (ON CONFLICT DO UPDATE) instead of REPLACE so child chat_messages are never cascade-deleted.
+    @Upsert
     suspend fun upsertSession(session: ChatSessionEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSessionIfAbsent(session: ChatSessionEntity): Long
+
+    @Query("UPDATE chat_sessions SET providerName = :providerName, modelId = :modelId, updatedAt = :updatedAt WHERE id = :sessionId")
+    suspend fun updateSessionActivity(sessionId: String, providerName: String, modelId: String, updatedAt: Long)
+
+    @Query("UPDATE chat_sessions SET updatedAt = :updatedAt WHERE id = :sessionId")
+    suspend fun updateTimestamp(sessionId: String, updatedAt: Long)
 
     @Query("UPDATE chat_sessions SET title = :title, updatedAt = :updatedAt WHERE id = :sessionId")
     suspend fun updateTitle(sessionId: String, title: String, updatedAt: Long)
@@ -33,13 +44,19 @@ interface ChatSessionDao {
 
 @Dao
 interface ChatMessageDao {
-    @Query("SELECT * FROM chat_messages WHERE sessionId = :sessionId ORDER BY createdAt ASC")
+    @Query(
+        "SELECT * FROM chat_messages WHERE sessionId = :sessionId " +
+            "ORDER BY createdAt ASC, CASE WHEN role = 'user' THEN 0 ELSE 1 END ASC, id ASC"
+    )
     fun observeMessagesForSession(sessionId: String): Flow<List<ChatMessageEntity>>
 
-    @Query("SELECT * FROM chat_messages WHERE sessionId = :sessionId ORDER BY createdAt ASC")
+    @Query(
+        "SELECT * FROM chat_messages WHERE sessionId = :sessionId " +
+            "ORDER BY createdAt ASC, CASE WHEN role = 'user' THEN 0 ELSE 1 END ASC, id ASC"
+    )
     suspend fun getMessagesForSessionOnce(sessionId: String): List<ChatMessageEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertMessage(message: ChatMessageEntity)
 
     @Update
@@ -63,7 +80,7 @@ interface MemoryDao {
     @Query("SELECT * FROM memories ORDER BY updatedAt DESC")
     suspend fun getAllMemoriesOnce(): List<MemoryEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertMemory(memory: MemoryEntity)
 
     @Query("UPDATE memories SET isEnabled = :enabled, updatedAt = :updatedAt WHERE id = :memoryId")

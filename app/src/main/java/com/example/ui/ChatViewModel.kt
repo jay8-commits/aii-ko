@@ -29,11 +29,15 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 sealed interface AppDestination {
@@ -41,6 +45,12 @@ sealed interface AppDestination {
     data object Providers : AppDestination
     data object Memories : AppDestination
 }
+
+data class ActiveMessagesState(
+    val sessionId: String? = null,
+    val messages: List<ChatMessageEntity> = emptyList(),
+    val isLoading: Boolean = false,
+)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
@@ -55,23 +65,42 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferencesState())
 
     val sessions: StateFlow<List<ChatSessionEntity>> = repository.sessions
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val memories: StateFlow<List<MemoryEntity>> = repository.memories
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val _activeSessionId = MutableStateFlow<String?>(null)
     val activeSessionId: StateFlow<String?> = _activeSessionId.asStateFlow()
 
-    val activeMessages: StateFlow<List<ChatMessageEntity>> = _activeSessionId
+    val activeMessagesState: StateFlow<ActiveMessagesState> = _activeSessionId
         .flatMapLatest { id ->
-            if (id == null) flowOf(emptyList()) else repository.observeMessages(id)
+            if (id == null) {
+                flowOf(ActiveMessagesState(sessionId = null, messages = emptyList(), isLoading = false))
+            } else {
+                repository.observeMessages(id)
+                    .map { list -> ActiveMessagesState(sessionId = id, messages = list, isLoading = false) }
+                    .onStart { emit(ActiveMessagesState(sessionId = id, messages = emptyList(), isLoading = true)) }
+            }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            ActiveMessagesState(sessionId = null, messages = emptyList(), isLoading = false),
+        )
 
-    val streamingState: StateFlow<StreamingUiState> = coordinator.streamingState
+    val activeMessages: StateFlow<List<ChatMessageEntity>> = activeMessagesState
+        .map { it.messages }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val isStreaming: StateFlow<Boolean> = coordinator.streamingState
+    val streamingState: StateFlow<StreamingUiState> = combine(
+        _activeSessionId,
+        coordinator.activeStreams,
+    ) { sessionId, streams ->
+        sessionId?.let { streams[it] } ?: StreamingUiState()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, StreamingUiState())
+
+    val isStreaming: StateFlow<Boolean> = streamingState
         .map { it.isStreaming }
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
@@ -97,6 +126,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val snackbarEvents = _snackbarEvents.asSharedFlow()
 
     private var draftSaveJob: Job? = null
+    private val sendMutex = Mutex()
+
+    @Volatile
+    private var userInteractedWithSession = false
 
     init {
         viewModelScope.launch {
@@ -104,13 +137,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (snapshot.draftComposerText.isNotEmpty() && _draftText.value.isEmpty()) {
                 _draftText.value = snapshot.draftComposerText
             }
-            val activeStreamSession = coordinator.streamingState.value.sessionId
+            if (userInteractedWithSession || _activeSessionId.value != null) return@launch
+
+            val activeStreamSession = coordinator.activeStreams.value.keys.firstOrNull()
             val restoredId = activeStreamSession ?: snapshot.lastActiveSessionId
-            if (restoredId != null && _activeSessionId.value == null) {
+            if (restoredId != null) {
                 val exists = repository.getSession(restoredId) != null
-                if (exists) {
+                if (exists && !userInteractedWithSession && _activeSessionId.value == null) {
                     _activeSessionId.value = restoredId
                     coordinator.repairInterruptedPlaceholders(restoredId)
+                } else if (!exists) {
+                    prefsRepository.setLastActiveSessionId(null)
                 }
             }
         }
@@ -130,6 +167,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startNewChat() {
+        userInteractedWithSession = true
         _activeSessionId.value = null
         _pendingAttachments.value = emptyList()
         _destination.value = AppDestination.Chat
@@ -139,6 +177,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectSession(sessionId: String) {
+        userInteractedWithSession = true
         _activeSessionId.value = sessionId
         _destination.value = AppDestination.Chat
         coordinator.repairInterruptedPlaceholders(sessionId)
@@ -161,7 +200,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteSession(sessionId: String) {
+        userInteractedWithSession = true
         viewModelScope.launch {
+            coordinator.stopGenerationAndAwait(sessionId)
             if (_activeSessionId.value == sessionId) {
                 _activeSessionId.value = null
                 prefsRepository.setLastActiveSessionId(null)
@@ -214,24 +255,30 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val attachments = _pendingAttachments.value
         if (text.isEmpty() && attachments.isEmpty()) return
 
-        val profile = preferences.value.activeProfile
-        if (profile == null) {
-            _snackbarEvents.tryEmit("Add an API key first in API Keys & Credits.")
-            _destination.value = AppDestination.Providers
-            return
-        }
-
-        _pendingAttachments.value = emptyList()
-        _draftText.value = ""
+        userInteractedWithSession = true
 
         viewModelScope.launch {
-            prefsRepository.setDraftComposerText("")
-            val now = System.currentTimeMillis()
-            val sessionId = _activeSessionId.value ?: UUID.randomUUID().toString().also { newId ->
+            sendMutex.withLock {
+                val currentPrefs = preferences.value.takeIf { it.activeProfile != null }
+                    ?: prefsRepository.getInitialSnapshot()
+                val profile = currentPrefs.activeProfile
+                if (profile == null) {
+                    _snackbarEvents.tryEmit("Add an API key first in API Keys & Credits.")
+                    _destination.value = AppDestination.Providers
+                    return@withLock
+                }
+
+                _pendingAttachments.value = emptyList()
+                _draftText.value = ""
+                prefsRepository.setDraftComposerText("")
+
+                val now = System.currentTimeMillis()
+                val sessionId = _activeSessionId.value ?: UUID.randomUUID().toString()
                 val autoTitle = buildSessionTitle(text, attachments)
-                repository.upsertSession(
+
+                repository.ensureSessionAndRecordActivity(
                     ChatSessionEntity(
-                        id = newId,
+                        id = sessionId,
                         title = autoTitle,
                         providerName = profile.provider.shortName,
                         modelId = profile.selectedModel,
@@ -239,77 +286,84 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         updatedAt = now,
                     )
                 )
-                _activeSessionId.value = newId
-                prefsRepository.setLastActiveSessionId(newId)
-            }
 
-            repository.getSession(sessionId)?.let { existing ->
-                repository.upsertSession(
-                    existing.copy(
-                        providerName = profile.provider.shortName,
-                        modelId = profile.selectedModel,
-                        updatedAt = now,
-                    )
+                if (_activeSessionId.value != sessionId) {
+                    _activeSessionId.value = sessionId
+                }
+                prefsRepository.setLastActiveSessionId(sessionId)
+
+                val existingMaxCreated = repository.getMessagesOnce(sessionId).maxOfOrNull { it.createdAt } ?: 0L
+                val userMsgCreatedAt = maxOf(now, existingMaxCreated + 1L)
+
+                val userMsg = ChatMessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    sessionId = sessionId,
+                    role = "user",
+                    content = text,
+                    attachmentsJson = ChatMessageEntity.serializeAttachments(attachments),
+                    createdAt = userMsgCreatedAt,
+                )
+                repository.upsertMessage(userMsg)
+
+                coordinator.startGeneration(
+                    sessionId = sessionId,
+                    profile = profile,
+                    autoMemoryEnabled = currentPrefs.autoMemoryEnabled,
+                    customSystemPrompt = currentPrefs.customSystemPrompt,
                 )
             }
-
-            val userMsg = ChatMessageEntity(
-                id = UUID.randomUUID().toString(),
-                sessionId = sessionId,
-                role = "user",
-                content = text,
-                attachmentsJson = ChatMessageEntity.serializeAttachments(attachments),
-                createdAt = now,
-            )
-            repository.upsertMessage(userMsg)
-
-            val prefs = preferences.value
-            coordinator.startGeneration(
-                sessionId = sessionId,
-                profile = profile,
-                autoMemoryEnabled = prefs.autoMemoryEnabled,
-                customSystemPrompt = prefs.customSystemPrompt,
-            )
         }
     }
 
     fun regenerateFromMessage(assistantMessage: ChatMessageEntity) {
-        val profile = preferences.value.activeProfile ?: return
         val sessionId = assistantMessage.sessionId
         viewModelScope.launch {
-            coordinator.stopGeneration()
-            repository.deleteMessagesFrom(sessionId, assistantMessage.createdAt)
-            val prefs = preferences.value
-            coordinator.startGeneration(
-                sessionId = sessionId,
-                profile = profile,
-                autoMemoryEnabled = prefs.autoMemoryEnabled,
-                customSystemPrompt = prefs.customSystemPrompt,
-            )
+            sendMutex.withLock {
+                val currentPrefs = preferences.value.takeIf { it.activeProfile != null }
+                    ?: prefsRepository.getInitialSnapshot()
+                val profile = currentPrefs.activeProfile ?: run {
+                    _snackbarEvents.tryEmit("Add an API key first in API Keys & Credits.")
+                    return@withLock
+                }
+                coordinator.stopGenerationAndAwait(sessionId)
+                repository.deleteMessagesFrom(sessionId, assistantMessage.createdAt)
+                coordinator.startGeneration(
+                    sessionId = sessionId,
+                    profile = profile,
+                    autoMemoryEnabled = currentPrefs.autoMemoryEnabled,
+                    customSystemPrompt = currentPrefs.customSystemPrompt,
+                )
+            }
         }
     }
 
     fun editAndResendMessage(userMessage: ChatMessageEntity, updatedText: String) {
         val trimmed = updatedText.trim()
         if (trimmed.isEmpty() && userMessage.parsedAttachments().isEmpty()) return
-        val profile = preferences.value.activeProfile ?: return
         val sessionId = userMessage.sessionId
         viewModelScope.launch {
-            coordinator.stopGeneration()
-            repository.deleteMessagesFrom(sessionId, userMessage.createdAt + 1L)
-            repository.upsertMessage(userMessage.copy(content = trimmed))
-            val prefs = preferences.value
-            coordinator.startGeneration(
-                sessionId = sessionId,
-                profile = profile,
-                autoMemoryEnabled = prefs.autoMemoryEnabled,
-                customSystemPrompt = prefs.customSystemPrompt,
-            )
+            sendMutex.withLock {
+                val currentPrefs = preferences.value.takeIf { it.activeProfile != null }
+                    ?: prefsRepository.getInitialSnapshot()
+                val profile = currentPrefs.activeProfile ?: run {
+                    _snackbarEvents.tryEmit("Add an API key first in API Keys & Credits.")
+                    return@withLock
+                }
+                coordinator.stopGenerationAndAwait(sessionId)
+                repository.deleteMessagesFrom(sessionId, userMessage.createdAt + 1L)
+                repository.upsertMessage(userMessage.copy(content = trimmed))
+                coordinator.startGeneration(
+                    sessionId = sessionId,
+                    profile = profile,
+                    autoMemoryEnabled = currentPrefs.autoMemoryEnabled,
+                    customSystemPrompt = currentPrefs.customSystemPrompt,
+                )
+            }
         }
     }
 
     fun stopStreaming() {
-        coordinator.stopGeneration()
+        coordinator.stopGeneration(_activeSessionId.value)
     }
 
     fun saveAndVerifyProfile(
@@ -452,10 +506,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val images = attachments.count { it.kind.name == "IMAGE" }
         val videos = attachments.count { it.kind.name == "VIDEO" }
-        return buildString {
-            if (images > 0) append("$images photo${if (images > 1) "s" else ""}")
-            if (images > 0 && videos > 0) append(" & ")
-            if (videos > 0) append("$videos video${if (videos > 1) "s" else ""}")
-        }.ifBlank { "New Chat" }
+        val docs = attachments.count { it.kind.name == "DOCUMENT" }
+        return buildList {
+            if (images > 0) add("$images photo${if (images > 1) "s" else ""}")
+            if (videos > 0) add("$videos video${if (videos > 1) "s" else ""}")
+            if (docs > 0) add("$docs file${if (docs > 1) "s" else ""}")
+        }.joinToString(" & ").ifBlank { "New Chat" }
     }
 }

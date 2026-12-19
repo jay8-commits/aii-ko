@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -97,7 +98,9 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
     val activeSessionId by viewModel.activeSessionId.collectAsStateWithLifecycle()
-    val messages by viewModel.activeMessages.collectAsStateWithLifecycle()
+    val messagesState by viewModel.activeMessagesState.collectAsStateWithLifecycle()
+    val messages = messagesState.messages
+    val isLoadingMessages = messagesState.isLoading
     val memories by viewModel.memories.collectAsStateWithLifecycle()
     val destination by viewModel.destination.collectAsStateWithLifecycle()
     val pendingAttachments by viewModel.pendingAttachments.collectAsStateWithLifecycle()
@@ -269,6 +272,7 @@ fun OmniChatApp(viewModel: ChatViewModel = viewModel()) {
                             activeProfile = prefs.activeProfile,
                             activeSessionId = activeSessionId,
                             messages = messages,
+                            isLoadingMessages = isLoadingMessages,
                             composerText = draftText,
                             onComposerTextChange = viewModel::updateDraftText,
                             pendingAttachments = pendingAttachments,
@@ -424,6 +428,7 @@ private fun ChatWorkspaceScaffold(
     activeProfile: com.example.data.model.ApiProfile?,
     activeSessionId: String?,
     messages: List<com.example.data.local.ChatMessageEntity>,
+    isLoadingMessages: Boolean,
     composerText: String,
     onComposerTextChange: (String) -> Unit,
     pendingAttachments: List<com.example.data.model.MediaAttachment>,
@@ -461,8 +466,8 @@ private fun ChatWorkspaceScaffold(
         }
     }
 
-    // Smart auto-scroll: jump when a new message is added, and gently follow only if already near bottom
-    LaunchedEffect(messages.size) {
+    // Smart auto-scroll: jump when switching sessions or adding a new message, and follow during stream if near bottom
+    LaunchedEffect(activeSessionId, messages.size) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
@@ -598,7 +603,11 @@ private fun ChatWorkspaceScaffold(
                     .fillMaxWidth(),
             ) {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    if (messages.isEmpty()) {
+                    if (isLoadingMessages && messages.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    } else if (messages.isEmpty()) {
                         EmptyChatWelcomeView(
                             activeProfile = activeProfile,
                             memoriesCount = enabledMemoriesCount,

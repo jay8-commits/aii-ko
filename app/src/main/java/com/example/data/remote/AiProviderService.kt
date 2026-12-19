@@ -11,10 +11,12 @@ import com.example.data.model.MediaAttachment
 import com.example.data.model.MediaKind
 import com.example.data.model.ModelInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -802,14 +804,19 @@ class AiProviderService {
                 var tokenSummary = ""
                 var receivedAnyText = false
                 var blockNote = ""
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
+                var streamError: String? = null
+                var line: String? = null
+                while (currentCoroutineContext().isActive && reader.readLine().also { line = it } != null) {
                     val l = line ?: continue
                     if (!l.startsWith("data:")) continue
                     val data = l.removePrefix("data:").trim()
                     if (data.isBlank() || data == "[DONE]") continue
                     runCatching {
                         val obj = JSONObject(data)
+                        val errObj = obj.optJSONObject("error")
+                        if (errObj != null) {
+                            streamError = errObj.optString("message").ifBlank { errObj.toString() }
+                        }
                         val feedback = obj.optJSONObject("promptFeedback")
                         val blockReason = feedback?.optString("blockReason").orEmpty()
                         if (blockReason.isNotBlank()) {
@@ -840,6 +847,10 @@ class AiProviderService {
                         }
                     }
                 }
+                if (streamError != null) {
+                    emit(StreamEvent.Error(streamError!!))
+                    return
+                }
                 if (!receivedAnyText && blockNote.isNotBlank()) {
                     emit(StreamEvent.Error(blockNote))
                     return
@@ -848,6 +859,7 @@ class AiProviderService {
                 emit(StreamEvent.Completed)
             }
         }.onFailure { e ->
+            if (e is kotlinx.coroutines.CancellationException) throw e
             emit(StreamEvent.Error(e.message ?: "Gemini connection failed"))
         }
     }
@@ -951,8 +963,9 @@ class AiProviderService {
                 val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream()))
                 var inputTok = 0
                 var outputTok = 0
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
+                var streamError: String? = null
+                var line: String? = null
+                while (currentCoroutineContext().isActive && reader.readLine().also { line = it } != null) {
                     val l = line ?: continue
                     if (!l.startsWith("data:")) continue
                     val data = l.removePrefix("data:").trim()
@@ -960,6 +973,10 @@ class AiProviderService {
                     runCatching {
                         val obj = JSONObject(data)
                         when (obj.optString("type")) {
+                            "error" -> {
+                                val msg = obj.optJSONObject("error")?.optString("message").orEmpty()
+                                if (msg.isNotBlank()) streamError = msg
+                            }
                             "message_start" -> {
                                 val u = obj.optJSONObject("message")?.optJSONObject("usage")
                                 if (u != null) inputTok = u.optInt("input_tokens", 0)
@@ -978,6 +995,10 @@ class AiProviderService {
                         }
                     }
                 }
+                if (streamError != null) {
+                    emit(StreamEvent.Error(streamError!!))
+                    return
+                }
                 val total = inputTok + outputTok
                 val tokInfo = if (total > 0) "$total tokens" else ""
                 if (tokInfo.isNotBlank() || rateNote.isNotBlank()) {
@@ -986,6 +1007,7 @@ class AiProviderService {
                 emit(StreamEvent.Completed)
             }
         }.onFailure { e ->
+            if (e is kotlinx.coroutines.CancellationException) throw e
             emit(StreamEvent.Error(e.message ?: "Anthropic connection failed"))
         }
     }
@@ -1058,22 +1080,72 @@ class AiProviderService {
 
                 val remReq = resp.header("x-ratelimit-remaining-requests")
                 val rateNote = if (!remReq.isNullOrBlank()) "$remReq reqs left" else ""
+                val contentType = resp.header("Content-Type").orEmpty()
+
+                // Some 3rd-party OpenAI-compatible proxies return plain JSON even when stream=true
+                if (contentType.contains("application/json", ignoreCase = true) &&
+                    !contentType.contains("event-stream", ignoreCase = true)
+                ) {
+                    val jsonBody = resp.body?.string().orEmpty()
+                    val obj = runCatching { JSONObject(jsonBody) }.getOrNull()
+                    val errObj = obj?.optJSONObject("error")
+                    if (errObj != null) {
+                        emit(StreamEvent.Error(errObj.optString("message").ifBlank { errObj.toString() }))
+                        return 200
+                    }
+                    val firstMsg = obj?.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+                    val text = firstMsg?.optString("content").orEmpty()
+                        .ifBlank { firstMsg?.optString("reasoning_content").orEmpty() }
+                    if (text.isNotEmpty()) {
+                        emit(StreamEvent.Delta(text))
+                    } else {
+                        emit(StreamEvent.Error(parseErrorMessage(jsonBody, resp.code)))
+                        return 200
+                    }
+                    val usage = obj?.optJSONObject("usage")
+                    val total = usage?.optInt("total_tokens", 0) ?: 0
+                    val tokInfo = if (total > 0) "$total tokens" else ""
+                    if (tokInfo.isNotBlank() || rateNote.isNotBlank()) {
+                        emit(StreamEvent.Meta(tokenInfo = tokInfo, rateLimitNote = rateNote))
+                    }
+                    emit(StreamEvent.Completed)
+                    return 200
+                }
+
                 val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream()))
                 var tokenInfo = ""
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
+                var receivedContent = false
+                val reasoningFallback = StringBuilder()
+                var streamError: String? = null
+                var line: String? = null
+                while (currentCoroutineContext().isActive && reader.readLine().also { line = it } != null) {
                     val l = line ?: continue
                     if (!l.startsWith("data:")) continue
                     val data = l.removePrefix("data:").trim()
                     if (data.isBlank() || data == "[DONE]") continue
                     runCatching {
                         val obj = JSONObject(data)
+                        val errObj = obj.optJSONObject("error")
+                        if (errObj != null) {
+                            streamError = errObj.optString("message").ifBlank { errObj.toString() }
+                        }
                         val choices = obj.optJSONArray("choices")
                         if (choices != null && choices.length() > 0) {
                             val choice = choices.getJSONObject(0)
                             val delta = choice.optJSONObject("delta")
                             val content = delta?.optString("content").orEmpty()
-                            if (content.isNotEmpty()) emit(StreamEvent.Delta(content))
+                            if (content.isNotEmpty()) {
+                                receivedContent = true
+                                emit(StreamEvent.Delta(content))
+                            } else {
+                                val reasoning = delta?.optString("reasoning_content").orEmpty()
+                                if (reasoning.isNotEmpty()) reasoningFallback.append(reasoning)
+                                val nonStreamMsg = choice.optJSONObject("message")?.optString("content").orEmpty()
+                                if (nonStreamMsg.isNotEmpty()) {
+                                    receivedContent = true
+                                    emit(StreamEvent.Delta(nonStreamMsg))
+                                }
+                            }
                         }
                         val usage = obj.optJSONObject("usage")
                         if (usage != null) {
@@ -1081,6 +1153,13 @@ class AiProviderService {
                             if (total > 0) tokenInfo = "$total tokens"
                         }
                     }
+                }
+                if (!receivedContent && reasoningFallback.isNotEmpty()) {
+                    emit(StreamEvent.Delta(reasoningFallback.toString()))
+                }
+                if (streamError != null) {
+                    emit(StreamEvent.Error(streamError!!))
+                    return 200
                 }
                 if (tokenInfo.isNotBlank() || rateNote.isNotBlank()) {
                     emit(StreamEvent.Meta(tokenInfo = tokenInfo, rateLimitNote = rateNote))
@@ -1103,6 +1182,7 @@ class AiProviderService {
                 }
             }
         }.onFailure { e ->
+            if (e is kotlinx.coroutines.CancellationException) throw e
             emit(StreamEvent.Error(e.message ?: "Request failed"))
         }
     }

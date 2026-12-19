@@ -9,15 +9,21 @@ import com.example.data.remote.AiProviderService
 import com.example.data.remote.MemoryTagParser
 import com.example.data.remote.StreamEvent
 import com.example.data.repository.ChatRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class StreamingUiState(
     val isStreaming: Boolean = false,
@@ -28,8 +34,9 @@ data class StreamingUiState(
 
 /**
  * Application-scoped coordinator so AI generation continues uninterrupted across
- * screen locks, Back navigation, configuration changes, and backgrounding, while
- * throttling UI updates and checkpointing partial replies to Room.
+ * screen locks, Back navigation, configuration changes, switching chats, and backgrounding,
+ * while throttling UI updates, checkpointing partial replies to Room, and guaranteeing
+ * final persistence even if stopped or cancelled.
  */
 class ChatGenerationCoordinator private constructor(context: Context) {
 
@@ -39,10 +46,10 @@ class ChatGenerationCoordinator private constructor(context: Context) {
     private val aiService = AiProviderService()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var activeJob: Job? = null
+    private val activeJobs = ConcurrentHashMap<String, Job>()
 
-    private val _streamingState = MutableStateFlow(StreamingUiState())
-    val streamingState: StateFlow<StreamingUiState> = _streamingState.asStateFlow()
+    private val _activeStreams = MutableStateFlow<Map<String, StreamingUiState>>(emptyMap())
+    val activeStreams: StateFlow<Map<String, StreamingUiState>> = _activeStreams.asStateFlow()
 
     fun startGeneration(
         sessionId: String,
@@ -50,20 +57,14 @@ class ChatGenerationCoordinator private constructor(context: Context) {
         autoMemoryEnabled: Boolean,
         customSystemPrompt: String,
     ) {
-        activeJob?.cancel()
+        activeJobs.remove(sessionId)?.cancel()
         val assistantId = UUID.randomUUID().toString()
-        val createdAt = System.currentTimeMillis()
 
-        activeJob = scope.launch {
-            _streamingState.value = StreamingUiState(
-                isStreaming = true,
-                sessionId = sessionId,
-                messageId = assistantId,
-                content = "",
-            )
-
+        val job = scope.launch {
             val history = repository.getMessagesOnce(sessionId)
             val enabledMemories = repository.getEnabledMemories()
+            val lastCreated = history.maxOfOrNull { it.createdAt } ?: 0L
+            val createdAt = maxOf(System.currentTimeMillis(), lastCreated + 1L)
 
             val placeholder = ChatMessageEntity(
                 id = assistantId,
@@ -76,106 +77,147 @@ class ChatGenerationCoordinator private constructor(context: Context) {
             )
             repository.upsertMessage(placeholder)
 
+            _activeStreams.update { map ->
+                map + (
+                    sessionId to StreamingUiState(
+                        isStreaming = true,
+                        sessionId = sessionId,
+                        messageId = assistantId,
+                        content = "",
+                    )
+                    )
+            }
+
             val buffer = StringBuilder()
             var tokenInfo = ""
             var errorText: String? = null
+            var wasCancelled = false
             var lastUiEmitMs = 0L
             var lastDbCheckpointMs = System.currentTimeMillis()
 
-            aiService.streamChat(
-                profile = profile,
-                history = history,
-                memories = enabledMemories,
-                autoMemoryEnabled = autoMemoryEnabled,
-                customSystemPrompt = customSystemPrompt,
-            ).collect { event ->
-                when (event) {
-                    is StreamEvent.Delta -> {
-                        buffer.append(event.text)
-                        val now = System.currentTimeMillis()
-                        if (now - lastUiEmitMs >= 65L) {
-                            lastUiEmitMs = now
-                            val visible = MemoryTagParser.stripPartialStreamingTag(buffer.toString())
-                            _streamingState.value = _streamingState.value.copy(content = visible)
-                            if (now - lastDbCheckpointMs >= 1200L && visible.isNotBlank()) {
-                                lastDbCheckpointMs = now
-                                repository.upsertMessage(placeholder.copy(content = visible))
+            try {
+                aiService.streamChat(
+                    profile = profile,
+                    history = history,
+                    memories = enabledMemories,
+                    autoMemoryEnabled = autoMemoryEnabled,
+                    customSystemPrompt = customSystemPrompt,
+                ).collect { event ->
+                    when (event) {
+                        is StreamEvent.Delta -> {
+                            buffer.append(event.text)
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiEmitMs >= 65L) {
+                                lastUiEmitMs = now
+                                val visible = MemoryTagParser.stripPartialStreamingTag(buffer.toString())
+                                _activeStreams.update { map ->
+                                    val cur = map[sessionId]
+                                    if (cur != null && cur.messageId == assistantId) {
+                                        map + (sessionId to cur.copy(content = visible))
+                                    } else {
+                                        map
+                                    }
+                                }
+                                if (now - lastDbCheckpointMs >= 1200L && visible.isNotBlank()) {
+                                    lastDbCheckpointMs = now
+                                    repository.upsertMessage(placeholder.copy(content = visible))
+                                }
+                            }
+                        }
+
+                        is StreamEvent.Meta -> {
+                            tokenInfo = listOf(event.tokenInfo, event.rateLimitNote)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" • ")
+                        }
+
+                        StreamEvent.Completed -> Unit
+
+                        is StreamEvent.Error -> {
+                            errorText = event.message
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                wasCancelled = true
+            } catch (t: Throwable) {
+                errorText = t.message ?: "Unexpected generation error."
+            } finally {
+                withContext(NonCancellable) {
+                    val parsed = MemoryTagParser.extract(buffer.toString())
+                    val savedMemoryNotes = mutableListOf<String>()
+                    if (autoMemoryEnabled && !wasCancelled) {
+                        parsed.extractedMemories.forEach { (cat, fact) ->
+                            if (repository.addMemoryIfUnique(fact, cat)) {
+                                savedMemoryNotes.add(fact)
+                            }
+                        }
+                        if (savedMemoryNotes.isEmpty() && errorText == null) {
+                            val lastUserText = history.lastOrNull { it.role == "user" }?.content.orEmpty()
+                            extractExplicitRememberRequest(lastUserText)?.let { explicitFact ->
+                                if (repository.addMemoryIfUnique(explicitFact, MemoryCategory.NOTE.label)) {
+                                    savedMemoryNotes.add(explicitFact)
+                                }
                             }
                         }
                     }
-                    is StreamEvent.Meta -> {
-                        tokenInfo = listOf(event.tokenInfo, event.rateLimitNote)
-                            .filter { it.isNotBlank() }
-                            .joinToString(" • ")
+
+                    val finalContent = when {
+                        parsed.cleanDisplayText.isNotBlank() && errorText != null ->
+                            "${parsed.cleanDisplayText}\n\n> ⚠️ $errorText"
+                        parsed.cleanDisplayText.isNotBlank() -> parsed.cleanDisplayText
+                        errorText != null -> errorText!!
+                        wasCancelled -> "Generation stopped."
+                        else -> "No response received from provider."
                     }
-                    StreamEvent.Completed -> Unit
-                    is StreamEvent.Error -> {
-                        errorText = event.message
+
+                    val isPureError = errorText != null && parsed.cleanDisplayText.isBlank()
+
+                    runCatching {
+                        repository.upsertMessage(
+                            placeholder.copy(
+                                content = finalContent,
+                                tokenInfo = tokenInfo,
+                                memorySavedNote = savedMemoryNotes.joinToString(" • "),
+                                isError = isPureError,
+                            )
+                        )
+                        repository.updateSessionTimestamp(sessionId, System.currentTimeMillis())
                     }
+
+                    _activeStreams.update { map ->
+                        val cur = map[sessionId]
+                        if (cur?.messageId == assistantId) map - sessionId else map
+                    }
+                    activeJobs.remove(sessionId)
                 }
             }
+        }
 
-            val parsed = MemoryTagParser.extract(buffer.toString())
-            val savedMemoryNotes = mutableListOf<String>()
-            if (autoMemoryEnabled) {
-                parsed.extractedMemories.forEach { (cat, fact) ->
-                    if (repository.addMemoryIfUnique(fact, cat)) {
-                        savedMemoryNotes.add(fact)
-                    }
-                }
-                if (savedMemoryNotes.isEmpty() && errorText == null) {
-                    val lastUserText = history.lastOrNull { it.role == "user" }?.content.orEmpty()
-                    extractExplicitRememberRequest(lastUserText)?.let { explicitFact ->
-                        if (repository.addMemoryIfUnique(explicitFact, MemoryCategory.NOTE.label)) {
-                            savedMemoryNotes.add(explicitFact)
-                        }
-                    }
-                }
-            }
+        activeJobs[sessionId] = job
+    }
 
-            val finalContent = when {
-                parsed.cleanDisplayText.isNotBlank() -> parsed.cleanDisplayText
-                errorText != null -> errorText!!
-                else -> "No response received from provider."
-            }
-
-            repository.upsertMessage(
-                placeholder.copy(
-                    content = finalContent,
-                    tokenInfo = tokenInfo,
-                    memorySavedNote = savedMemoryNotes.joinToString(" • "),
-                    isError = errorText != null && parsed.cleanDisplayText.isBlank(),
-                )
-            )
-
-            _streamingState.value = StreamingUiState()
+    fun stopGeneration(sessionId: String? = null) {
+        if (sessionId != null) {
+            activeJobs.remove(sessionId)?.cancel()
+            _activeStreams.update { it - sessionId }
+        } else {
+            val keys = activeJobs.keys.toList()
+            keys.forEach { activeJobs.remove(it)?.cancel() }
+            _activeStreams.value = emptyMap()
         }
     }
 
-    fun stopGeneration() {
-        val current = _streamingState.value
-        activeJob?.cancel()
-        activeJob = null
-        _streamingState.value = StreamingUiState()
-
-        val msgId = current.messageId
-        val sessId = current.sessionId
-        if (msgId != null && sessId != null) {
-            scope.launch {
-                val existing = repository.getMessagesOnce(sessId).firstOrNull { it.id == msgId }
-                if (existing != null && existing.content.isBlank()) {
-                    repository.upsertMessage(
-                        existing.copy(
-                            content = current.content.ifBlank { "Generation stopped." }
-                        )
-                    )
-                }
-            }
+    suspend fun stopGenerationAndAwait(sessionId: String) {
+        val job = activeJobs.remove(sessionId)
+        if (job != null) {
+            job.cancelAndJoin()
         }
+        _activeStreams.update { it - sessionId }
     }
 
     fun repairInterruptedPlaceholders(sessionId: String) {
-        if (_streamingState.value.isStreaming && _streamingState.value.sessionId == sessionId) return
+        if (_activeStreams.value[sessionId]?.isStreaming == true) return
         scope.launch {
             val messages = repository.getMessagesOnce(sessionId)
             messages.filter { it.role == "assistant" && it.content.isBlank() && !it.isError }

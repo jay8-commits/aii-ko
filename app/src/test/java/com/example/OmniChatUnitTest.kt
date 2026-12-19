@@ -77,4 +77,10 @@ class OmniChatUnitTest {
         assertEquals(com.example.data.model.MediaKind.DOCUMENT, doc.kind)
         assertEquals("Main.kt", doc.displayName)
     }
+
+    @Test
+    fun stripPartialStreamingTagHandlesHalfTag() {
+        val partial = "Hello there!\n[[REMEMBER: Preference | Likes concise"
+        assertEquals("Hello there!", MemoryTagParser.stripPartialStreamingTag(partial))
+    }
 }
